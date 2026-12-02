@@ -6,13 +6,14 @@ license = "MIT"
 description = "OWPE — Native Multi-API Open Wallpaper Engine for Windows (DX12, Vulkan, DX11, OpenGL)"
 
 [dependencies]
-siftx12 = { path = "../../../siftx12" }
-siftvulkan = { path = "../../../siftvulkan" }
+siftx12 = "0.2"
+siftvulkan = "0.1"
+siftx11 = "0.1"
+siftgl = "0.1"
 owpe-sdk = { path = "../owpe-sdk" }
 owpe-sl = { path = "../owpe-sl" }
 libloading = "0.8"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-glow = "0.16"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"

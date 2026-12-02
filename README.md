@@ -10,10 +10,11 @@ Native Windows live wallpaper engine and standalone 3D scene studio written in R
 
 ## Highlights
 
-- **4 Native GPU Backends** (selectable live from Settings):
-  - **DirectX 12 (Default)** powered by [`siftx12`](https://github.com/omrcooking/siftx12)
-  - **Vulkan (High Performance)** powered by [`siftvulkan`](https://github.com/omrcooking/siftvulkan) with pure-Rust SPIR-V compilation via `naga`
-  - **DirectX 11** and **OpenGL 3.3** legacy fallbacks
+- **4 Native GPU Backends** (all powered by the zero/minimal-dependency `sift*` family, selectable live from Settings):
+  - **DirectX 12 (Default)** powered by [`siftx12`](https://crates.io/crates/siftx12)
+  - **Vulkan (High Performance)** powered by [`siftvulkan`](https://crates.io/crates/siftvulkan) with pure-Rust SPIR-V compilation via `naga`
+  - **DirectX 11** powered by [`siftx11`](https://crates.io/crates/siftx11)
+  - **OpenGL 3.3 Core** powered by [`siftgl`](https://crates.io/crates/siftgl)
 - **OWSL (`owpe-sl`) Cross-API Shader Language**: Write one `.owsl` shader and compile it automatically to HLSL SM 5.0 (DX12/DX11), GLSL 330 (OpenGL), and Vulkan GLSL 450 / SPIR-V (Vulkan).
 - **Hardware 3D Wallpapers & Standalone OWPE Studio (`owpe-studio.exe`)**:
   - Compose multi-object 3D scenes with parametric primitives or import **Wavefront `.obj`** and **glTF / `.glb`** models.

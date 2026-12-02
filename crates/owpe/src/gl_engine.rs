@@ -3,8 +3,12 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use glow::HasContext;
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
+use siftgl::{
+    Buffer, BufferDesc, Capability, ClearColor, ClearMask, ContextDesc, DataType, GlContext,
+    IndexType, PrimitiveMode, Program, Texture, Texture2DDesc, VertexArray, VertexAttribDesc,
+    Viewport,
+};
 use windows::core::PCSTR;
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::Graphics::OpenGL::{
@@ -16,7 +20,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, Lo
 
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
-    mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
+    as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
     resolve_3d_scene_colors, shader_index, AddonRuntimeSpec, VideoPipe, WorkerMsg,
 };
 use crate::osavm::{NativeDllAddon, OwpeSecureVm};
@@ -268,34 +272,6 @@ void main() {
 }
 "#;
 
-unsafe fn compile_gl_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glow::Program, String> {
-    let prog = gl.create_program()?;
-    let vs = gl.create_shader(glow::VERTEX_SHADER)?;
-    gl.shader_source(vs, vs_src);
-    gl.compile_shader(vs);
-    if !gl.get_shader_compile_status(vs) {
-        let log = gl.get_shader_info_log(vs);
-        return Err(format!("OpenGL VS compile error: {log}"));
-    }
-    let fs = gl.create_shader(glow::FRAGMENT_SHADER)?;
-    gl.shader_source(fs, fs_src);
-    gl.compile_shader(fs);
-    if !gl.get_shader_compile_status(fs) {
-        let log = gl.get_shader_info_log(fs);
-        return Err(format!("OpenGL FS compile error: {log}"));
-    }
-    gl.attach_shader(prog, vs);
-    gl.attach_shader(prog, fs);
-    gl.link_program(prog);
-    if !gl.get_program_link_status(prog) {
-        let log = gl.get_program_info_log(prog);
-        return Err(format!("OpenGL link error: {log}"));
-    }
-    gl.delete_shader(vs);
-    gl.delete_shader(fs);
-    Ok(prog)
-}
-
 fn mat4_col_major(m: [[f32; 4]; 4]) -> [f32; 16] {
     [
         m[0][0], m[1][0], m[2][0], m[3][0],
@@ -303,6 +279,76 @@ fn mat4_col_major(m: [[f32; 4]; 4]) -> [f32; 16] {
         m[0][2], m[1][2], m[2][2], m[3][2],
         m[0][3], m[1][3], m[2][3], m[3][3],
     ]
+}
+
+fn set_u_f32(prog: &Program, name: &str, v: f32) {
+    if let Ok(Some(loc)) = prog.uniform_location(name) {
+        prog.set_f32(loc, v);
+    }
+}
+fn set_u_i32(prog: &Program, name: &str, v: i32) {
+    if let Ok(Some(loc)) = prog.uniform_location(name) {
+        prog.set_i32(loc, v);
+    }
+}
+fn set_u_vec2(prog: &Program, name: &str, v: [f32; 2]) {
+    if let Ok(Some(loc)) = prog.uniform_location(name) {
+        prog.set_vec2(loc, v);
+    }
+}
+fn set_u_vec4(prog: &Program, name: &str, v: [f32; 4]) {
+    if let Ok(Some(loc)) = prog.uniform_location(name) {
+        prog.set_vec4(loc, v);
+    }
+}
+fn set_u_mat4(prog: &Program, name: &str, m: &[f32; 16]) {
+    if let Ok(Some(loc)) = prog.uniform_location(name) {
+        prog.set_mat4(loc, m, false);
+    }
+}
+
+fn build_mesh_vao(
+    gl: &GlContext,
+    v_bytes: &[u8],
+    i_bytes: &[u8],
+) -> Result<(VertexArray, Buffer, Buffer), String> {
+    let vao = VertexArray::new(gl).map_err(|e| format!("siftgl VertexArray::new: {e}"))?;
+    let vbo = Buffer::new(gl, &BufferDesc::vertex(v_bytes.len()))
+        .map_err(|e| format!("siftgl Buffer::new(VBO): {e}"))?;
+    vbo.write_bytes(0, v_bytes)
+        .map_err(|e| format!("siftgl VBO write: {e}"))?;
+    let ebo = Buffer::new(gl, &BufferDesc::index(i_bytes.len()))
+        .map_err(|e| format!("siftgl Buffer::new(EBO): {e}"))?;
+    ebo.write_bytes(0, i_bytes)
+        .map_err(|e| format!("siftgl EBO write: {e}"))?;
+
+    vao.set_attrib_pointer(
+        &vbo,
+        &VertexAttribDesc {
+            location: 0,
+            components: 3,
+            data_type: DataType::F32,
+            normalized: false,
+            stride: 24,
+            offset: 0,
+        },
+    )
+    .map_err(|e| format!("siftgl attrib 0: {e}"))?;
+    vao.set_attrib_pointer(
+        &vbo,
+        &VertexAttribDesc {
+            location: 1,
+            components: 3,
+            data_type: DataType::F32,
+            normalized: false,
+            stride: 24,
+            offset: 12,
+        },
+    )
+    .map_err(|e| format!("siftgl attrib 1: {e}"))?;
+    vao.set_index_buffer(&ebo)
+        .map_err(|e| format!("siftgl set_index_buffer: {e}"))?;
+    Ok((vao, vbo, ebo))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,39 +376,38 @@ pub fn run_gl_worker(
         }
     };
 
-    let (hdc, hglrc, gl, prog_shader, prog_media, prog_3d, vao_empty, tex_media, floor_vao, _floor_vbo, _floor_ebo) =
-        match (|| -> Result<_, String> {
-            unsafe {
-                let hdc = GetDC(Some(hwnd));
-                if hdc.0.is_null() {
-                    return Err("OpenGL GetDC failed".into());
-                }
-                let pfd = PIXELFORMATDESCRIPTOR {
-                    nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
-                    nVersion: 1,
-                    dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
-                    iPixelType: PFD_TYPE_RGBA,
-                    cColorBits: 32,
-                    cDepthBits: 24,
-                    iLayerType: PFD_MAIN_PLANE.0 as u8,
-                    ..Default::default()
-                };
-                let pf = ChoosePixelFormat(hdc, &pfd);
-                if pf == 0 {
-                    return Err("OpenGL ChoosePixelFormat failed".into());
-                }
-                SetPixelFormat(hdc, pf, &pfd).map_err(|e| format!("SetPixelFormat failed: {e}"))?;
-                let hglrc = wglCreateContext(hdc)
-                    .map_err(|e| format!("wglCreateContext failed: {e}"))?;
-                wglMakeCurrent(hdc, hglrc)
-                    .map_err(|e| format!("wglMakeCurrent failed: {e}"))?;
+    let init_res = (|| -> Result<_, String> {
+        unsafe {
+            let hdc = GetDC(Some(hwnd));
+            if hdc.0.is_null() {
+                return Err("OpenGL GetDC failed".into());
+            }
+            let pfd = PIXELFORMATDESCRIPTOR {
+                nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+                nVersion: 1,
+                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                iPixelType: PFD_TYPE_RGBA,
+                cColorBits: 32,
+                cDepthBits: 24,
+                iLayerType: PFD_MAIN_PLANE.0 as u8,
+                ..Default::default()
+            };
+            let pf = ChoosePixelFormat(hdc, &pfd);
+            if pf == 0 {
+                return Err("OpenGL ChoosePixelFormat failed".into());
+            }
+            SetPixelFormat(hdc, pf, &pfd).map_err(|e| format!("SetPixelFormat failed: {e}"))?;
+            let hglrc =
+                wglCreateContext(hdc).map_err(|e| format!("wglCreateContext failed: {e}"))?;
+            wglMakeCurrent(hdc, hglrc).map_err(|e| format!("wglMakeCurrent failed: {e}"))?;
 
-                let ogl_name = CString::new("opengl32.dll").unwrap();
-                let ogl_mod = GetModuleHandleA(PCSTR(ogl_name.as_ptr().cast()))
-                    .or_else(|_| LoadLibraryA(PCSTR(ogl_name.as_ptr().cast())))
-                    .ok();
+            let ogl_name = CString::new("opengl32.dll").unwrap();
+            let ogl_mod = GetModuleHandleA(PCSTR(ogl_name.as_ptr().cast()))
+                .or_else(|_| LoadLibraryA(PCSTR(ogl_name.as_ptr().cast())))
+                .ok();
 
-                let gl = glow::Context::from_loader_function(|name| {
+            let gl = GlContext::from_loader(
+                |name| {
                     let c = match CString::new(name) {
                         Ok(c) => c,
                         Err(_) => return std::ptr::null(),
@@ -376,81 +421,81 @@ pub fn run_gl_worker(
                         }
                     }
                     std::ptr::null()
-                });
+                },
+                &ContextDesc::default(),
+            )
+            .map_err(|e| format!("siftgl GlContext::from_loader failed: {e}"))?;
 
-                let prog_shader = compile_gl_program(&gl, GL_VS_FULLSCREEN, GL_FS_SHADER)?;
-                let prog_media = compile_gl_program(&gl, GL_VS_FULLSCREEN, GL_FS_MEDIA)?;
-                let prog_3d = compile_gl_program(&gl, GL_VS_3D, GL_FS_3D)?;
-                let vao_empty = gl.create_vertex_array()?;
+            let prog_shader = Program::from_vertex_fragment(&gl, GL_VS_FULLSCREEN, GL_FS_SHADER)
+                .map_err(|e| format!("siftgl shader program: {e}"))?;
+            let prog_media = Program::from_vertex_fragment(&gl, GL_VS_FULLSCREEN, GL_FS_MEDIA)
+                .map_err(|e| format!("siftgl media program: {e}"))?;
+            let prog_3d = Program::from_vertex_fragment(&gl, GL_VS_3D, GL_FS_3D)
+                .map_err(|e| format!("siftgl 3D program: {e}"))?;
+            let vao_empty =
+                VertexArray::new(&gl).map_err(|e| format!("siftgl vao_empty: {e}"))?;
 
-                let tex_media = gl.create_texture()?;
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex_media));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let floor_verts: [OwpeVertex3D; 4] = [
+                OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
+                OwpeVertex3D { pos: [ 7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
+                OwpeVertex3D { pos: [ 7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
+                OwpeVertex3D { pos: [-7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
+            ];
+            let floor_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+            let (floor_vao, _floor_vbo, _floor_ebo) = build_mesh_vao(
+                &gl,
+                as_byte_slice(&floor_verts),
+                as_byte_slice(&floor_indices),
+            )?;
 
-                // Floor quad VAO/VBO/EBO
-                let floor_verts: [OwpeVertex3D; 4] = [
-                    OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
-                    OwpeVertex3D { pos: [ 7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
-                    OwpeVertex3D { pos: [ 7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
-                    OwpeVertex3D { pos: [-7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
-                ];
-                let floor_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-                let floor_vao = gl.create_vertex_array()?;
-                let floor_vbo = gl.create_buffer()?;
-                let floor_ebo = gl.create_buffer()?;
-                gl.bind_vertex_array(Some(floor_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(floor_vbo));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    std::slice::from_raw_parts(
-                        floor_verts.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(&floor_verts),
-                    ),
-                    glow::STATIC_DRAW,
-                );
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(floor_ebo));
-                gl.buffer_data_u8_slice(
-                    glow::ELEMENT_ARRAY_BUFFER,
-                    std::slice::from_raw_parts(
-                        floor_indices.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(&floor_indices),
-                    ),
-                    glow::STATIC_DRAW,
-                );
-                gl.enable_vertex_attrib_array(0);
-                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-                gl.enable_vertex_attrib_array(1);
-                gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
-                gl.bind_vertex_array(None);
+            Ok((
+                hdc,
+                hglrc,
+                gl,
+                prog_shader,
+                prog_media,
+                prog_3d,
+                vao_empty,
+                floor_vao,
+                _floor_vbo,
+                _floor_ebo,
+            ))
+        }
+    })();
 
-                Ok((hdc, hglrc, gl, prog_shader, prog_media, prog_3d, vao_empty, tex_media, floor_vao, floor_vbo, floor_ebo))
-            }
-        })() {
-            Ok(v) => {
-                let _ = init_tx.send(Ok(()));
-                v
-            }
-            Err(e) => {
-                win32::destroy_worker_host_window(hwnd);
-                let _ = init_tx.send(Err(e));
-                return;
-            }
-        };
+    let (
+        hdc,
+        hglrc,
+        gl,
+        prog_shader,
+        prog_media,
+        prog_3d,
+        vao_empty,
+        floor_vao,
+        _floor_vbo,
+        _floor_ebo,
+    ) = match init_res {
+        Ok(v) => {
+            let _ = init_tx.send(Ok(()));
+            v
+        }
+        Err(e) => {
+            win32::destroy_worker_host_window(hwnd);
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
 
+    let mut tex_media: Option<Texture> = None;
     let mut media_dims: (u32, u32) = (0, 0);
     let mut video_pipe: Option<VideoPipe> = None;
     let mut addon_dll: Option<NativeDllAddon> = None;
     let mut addon_vm: Option<OwpeSecureVm> = None;
-    let mut addon_prog: Option<glow::Program> = None;
+    let mut addon_prog: Option<Program> = None;
     let mut addon_uniforms: [f32; 4] = [0.0; 4];
     let mut dll_rgba_buf: Vec<u8> = Vec::new();
-    let mut mesh_vao: Option<glow::VertexArray> = None;
-    let mut mesh_vbo: Option<glow::Buffer> = None;
-    let mut mesh_ebo: Option<glow::Buffer> = None;
-    let mut mesh_index_count: i32 = 0;
+    let mut mesh_gpu: Option<(VertexArray, Buffer, Buffer)> = None;
+    let mut mesh_index_count: u32 = 0;
     let mut mesh_rev: u64 = 0;
     let mut smooth_mx: f32 = 0.5;
     let mut smooth_my: f32 = 0.5;
@@ -465,7 +510,12 @@ pub fn run_gl_worker(
         let mut should_stop = false;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                WorkerMsg::Update { item: ni, params: np, fps: nf, addon: na } => {
+                WorkerMsg::Update {
+                    item: ni,
+                    params: np,
+                    fps: nf,
+                    addon: na,
+                } => {
                     item = ni;
                     params = np;
                     fps = nf.clamp(15, 60);
@@ -486,16 +536,15 @@ pub fn run_gl_worker(
         if loaded_source != item.source {
             loaded_source = item.source.clone();
             video_pipe = None;
+            tex_media = None;
+            media_dims = (0, 0);
             addon_dll = None;
             addon_vm = None;
-            if let Some(old_p) = addon_prog.take() {
-                unsafe { gl.delete_program(old_p); }
-            }
+            addon_prog = None;
             addon_uniforms = [0.0; 4];
-            dll_rgba_buf.clear();
-            media_dims = (0, 0);
-            mesh_rev = 0;
+            mesh_gpu = None;
             mesh_index_count = 0;
+            mesh_rev = 0;
             needs_static_redraw = true;
 
             match item.kind {
@@ -503,28 +552,28 @@ pub fn run_gl_worker(
                     if let Ok(img) = image::open(&item.source) {
                         let rgba = img.to_rgba8();
                         let (iw, ih) = rgba.dimensions();
-                        let raw = rgba.into_raw();
-                        unsafe {
-                            gl.bind_texture(glow::TEXTURE_2D, Some(tex_media));
-                            gl.tex_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                glow::RGBA8 as i32,
-                                iw as i32,
-                                ih as i32,
-                                0,
-                                glow::RGBA,
-                                glow::UNSIGNED_BYTE,
-                                glow::PixelUnpackData::Slice(Some(&raw)),
-                            );
+                        if let Ok(tex) =
+                            Texture::new_2d(&gl, &Texture2DDesc::rgba8(iw, ih), Some(rgba.as_raw()))
+                        {
+                            tex_media = Some(tex);
+                            media_dims = (iw, ih);
                         }
-                        media_dims = (iw, ih);
                     }
                 }
                 WallpaperKind::Video => {
-                    if let Ok(pipe) = VideoPipe::spawn(&item.source, w_u32, h_u32, fps) {
-                        media_dims = (pipe.width, pipe.height);
-                        video_pipe = Some(pipe);
+                    let target_w = w_u32.min(1920);
+                    let target_h = h_u32.min(1080);
+                    if let Ok(mut vp) = VideoPipe::spawn(&item.source, target_w, target_h, fps) {
+                        let _ = vp.read_next_frame();
+                        if let Ok(tex) = Texture::new_2d(
+                            &gl,
+                            &Texture2DDesc::rgba8(vp.width, vp.height),
+                            Some(&vp.frame_buf),
+                        ) {
+                            media_dims = (vp.width, vp.height);
+                            tex_media = Some(tex);
+                            video_pipe = Some(vp);
+                        }
                     }
                 }
                 WallpaperKind::Addon => {
@@ -532,34 +581,43 @@ pub fn run_gl_worker(
                         if let Some(dp) = spec.dll_path.as_deref() {
                             if let Ok(dll) = NativeDllAddon::load(dp) {
                                 if !dll.is_gpu_3d() {
-                                    let aspect = (w_u32 as f32 / h_u32.max(1) as f32).clamp(0.5, 3.0);
-                                    let dw = ((720.0 * aspect).round() as u32).clamp(480, 1600) & !1;
-                                    let dh = 720u32;
-                                    dll_rgba_buf = vec![0u8; (dw * dh * 4) as usize];
-                                    media_dims = (dw, dh);
+                                    let dw = (w_u32 / 2).clamp(320, 960);
+                                    let dh = (h_u32 / 2).clamp(180, 540);
+                                    dll_rgba_buf.resize((dw * dh * 4) as usize, 0);
+                                    if let Ok(tex) = Texture::new_2d(
+                                        &gl,
+                                        &Texture2DDesc::rgba8(dw, dh),
+                                        Some(&dll_rgba_buf),
+                                    ) {
+                                        tex_media = Some(tex);
+                                        media_dims = (dw, dh);
+                                    }
                                 }
                                 addon_dll = Some(dll);
                             }
                         }
                         if addon_dll.is_none() {
                             if let Some(sp) = spec.script_path.as_deref() {
-                                if let Ok(vm) = OwpeSecureVm::load_from_file(sp, &spec.permissions) {
+                                if let Ok(vm) = OwpeSecureVm::load_from_file(sp, &spec.permissions)
+                                {
                                     addon_vm = Some(vm);
                                 }
                             }
                             if let Some(shp) = spec.shader_path.as_deref() {
-                                if let Ok(raw) = std::fs::read_to_string(shp) {
-                                    if shp
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|e| e.eq_ignore_ascii_case("owsl"))
-                                        .unwrap_or(false)
-                                    {
+                                if shp
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("owsl"))
+                                    .unwrap_or(false)
+                                {
+                                    if let Ok(raw) = std::fs::read_to_string(shp) {
                                         if let Ok(compiled) = owpe_sl::compile_owsl(&raw) {
-                                            if let Ok(p) = unsafe {
-                                                compile_gl_program(&gl, GL_VS_FULLSCREEN, &compiled.glsl330)
-                                            } {
-                                                addon_prog = Some(p);
+                                            if let Ok(prog) = Program::from_vertex_fragment(
+                                                &gl,
+                                                GL_VS_FULLSCREEN,
+                                                &compiled.glsl330,
+                                            ) {
+                                                addon_prog = Some(prog);
                                             }
                                         }
                                     }
@@ -572,39 +630,32 @@ pub fn run_gl_worker(
             }
         }
 
-        if paused && !needs_static_redraw {
+        if paused || (item.kind == WallpaperKind::Image && !needs_static_redraw) {
             thread::sleep(Duration::from_millis(80));
             last_tick = Instant::now();
             continue;
         }
-        if item.kind == WallpaperKind::Image && !needs_static_redraw {
-            thread::sleep(Duration::from_millis(120));
-            continue;
-        }
 
         let frame_start = Instant::now();
-        let dt = last_tick.elapsed().as_secs_f32().min(0.05);
+        let dt = last_tick.elapsed().as_secs_f32().min(0.1);
         last_tick = frame_start;
-        if !paused {
-            sim_time += dt * params.speed.clamp(0.05, 3.0);
-        }
+        sim_time += dt * params.speed.clamp(0.0, 4.0);
 
         let mut render_3d = false;
+        let mut cam_pos = [0.0f32, 0.35, 3.2];
         let mut mvp_mesh_arr = [0.0f32; 16];
         let mut model_mesh_arr = [0.0f32; 16];
         let mut mvp_floor_arr = [0.0f32; 16];
         let mut model_floor_arr = [0.0f32; 16];
-        let mut cam_pos = [0.0f32, 0.35, 3.1];
 
         if item.kind == WallpaperKind::Addon {
             if let Some(dll) = addon_dll.as_mut() {
                 let (mx, my, mdown) = win32::get_cursor_normalized(x, y, width, height);
-                let asset_bytes = params.asset_path.as_bytes();
                 let frame_ctx = OwpeFrameContext {
-                    width: if dll.is_gpu_3d() { w_u32 } else { media_dims.0 },
-                    height: if dll.is_gpu_3d() { h_u32 } else { media_dims.1 },
                     time: sim_time,
                     dt,
+                    width: if dll.is_gpu_3d() { w_u32 } else { media_dims.0 },
+                    height: if dll.is_gpu_3d() { h_u32 } else { media_dims.1 },
                     speed: params.speed,
                     density: params.density,
                     custom: params.custom,
@@ -612,8 +663,12 @@ pub fn run_gl_worker(
                     mouse_x: mx,
                     mouse_y: my,
                     mouse_down: u32::from(mdown),
-                    asset_path_ptr: if asset_bytes.is_empty() { std::ptr::null() } else { asset_bytes.as_ptr() },
-                    asset_path_len: asset_bytes.len(),
+                    asset_path_ptr: if params.asset_path.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        params.asset_path.as_ptr()
+                    },
+                    asset_path_len: params.asset_path.len(),
                 };
                 if dll.is_gpu_3d() {
                     if let Some(view) = dll.get_mesh_3d(&frame_ctx) {
@@ -623,72 +678,71 @@ pub fn run_gl_worker(
                             && view.vertex_count > 0
                             && view.index_count > 0
                         {
-                            unsafe {
-                                if mesh_vao.is_none() {
-                                    mesh_vao = gl.create_vertex_array().ok();
-                                    mesh_vbo = gl.create_buffer().ok();
-                                    mesh_ebo = gl.create_buffer().ok();
-                                }
-                                if let (Some(vao), Some(vbo), Some(ebo)) = (mesh_vao, mesh_vbo, mesh_ebo) {
-                                    let v_bytes = (view.vertex_count as usize) * std::mem::size_of::<OwpeVertex3D>();
-                                    let i_bytes = (view.index_count as usize) * std::mem::size_of::<u32>();
-                                    gl.bind_vertex_array(Some(vao));
-                                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-                                    gl.buffer_data_u8_slice(
-                                        glow::ARRAY_BUFFER,
-                                        std::slice::from_raw_parts(view.vertices_ptr.cast::<u8>(), v_bytes),
-                                        glow::STATIC_DRAW,
-                                    );
-                                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-                                    gl.buffer_data_u8_slice(
-                                        glow::ELEMENT_ARRAY_BUFFER,
-                                        std::slice::from_raw_parts(view.indices_ptr.cast::<u8>(), i_bytes),
-                                        glow::STATIC_DRAW,
-                                    );
-                                    gl.enable_vertex_attrib_array(0);
-                                    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-                                    gl.enable_vertex_attrib_array(1);
-                                    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
-                                    gl.bind_vertex_array(None);
-                                    mesh_index_count = view.index_count as i32;
-                                    mesh_rev = view.revision;
-                                }
+                            let v_bytes =
+                                (view.vertex_count as usize) * std::mem::size_of::<OwpeVertex3D>();
+                            let i_bytes = (view.index_count as usize) * std::mem::size_of::<u32>();
+                            let v_slice = unsafe {
+                                std::slice::from_raw_parts(view.vertices_ptr.cast::<u8>(), v_bytes)
+                            };
+                            let i_slice = unsafe {
+                                std::slice::from_raw_parts(view.indices_ptr.cast::<u8>(), i_bytes)
+                            };
+                            if let Ok(bundle) = build_mesh_vao(&gl, v_slice, i_slice) {
+                                mesh_gpu = Some(bundle);
+                                mesh_index_count = view.index_count;
+                                mesh_rev = view.revision;
                             }
                         }
                     }
+
                     let follow = (dt * 6.0).clamp(0.05, 0.35);
                     smooth_mx += (mx - smooth_mx) * follow;
                     smooth_my += (my - smooth_my) * follow;
+                    let (_, _, _, spin_mul, bob_amp, audio_ok) =
+                        resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+                    let (_, audio_bass) = if audio_ok {
+                        crate::audio::current_level()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let pulse_scale = 1.0 + audio_bass * 0.14;
+                    let bob_y = if bob_amp > 0.001 {
+                        (sim_time * 1.8).sin() * bob_amp
+                    } else {
+                        0.0
+                    };
                     let yaw = sim_time * 0.42 + (smooth_mx - 0.5) * 2.5;
                     let pitch = 0.22 + (smooth_my - 0.5) * 1.1;
                     cam_pos = [0.0, 0.35, params.custom.clamp(1.8, 5.5)];
                     let aspect = w_u32 as f32 / h_u32.max(1) as f32;
                     let proj = mat4_perspective_rh(45.0_f32.to_radians(), aspect, 0.1, 80.0);
                     let view_m = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-                    let vp = mat4_mul(proj, view_m);
-                    let m_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw));
-                    let m_floor = mat4_rot_y(yaw * 0.25);
-                    mvp_mesh_arr = mat4_col_major(mat4_mul(vp, m_mesh));
-                    model_mesh_arr = mat4_col_major(m_mesh);
-                    mvp_floor_arr = mat4_col_major(mat4_mul(vp, m_floor));
-                    model_floor_arr = mat4_col_major(m_floor);
-                    render_3d = mesh_vao.is_some() && mesh_index_count > 0;
-                } else {
-                    dll.render_rgba(&frame_ctx, &mut dll_rgba_buf);
-                    unsafe {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex_media));
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA8 as i32,
-                            media_dims.0 as i32,
-                            media_dims.1 as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&dll_rgba_buf)),
-                        );
+                    let vp_m = mat4_mul(proj, view_m);
+                    let mut model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw * spin_mul));
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            model_mesh[r][c] *= pulse_scale;
+                        }
                     }
+                    model_mesh[1][3] += bob_y;
+                    let model_floor = mat4_rot_y(yaw * 0.25);
+
+                    mvp_mesh_arr = mat4_col_major(mat4_mul(vp_m, model_mesh));
+                    model_mesh_arr = mat4_col_major(model_mesh);
+                    mvp_floor_arr = mat4_col_major(mat4_mul(vp_m, model_floor));
+                    model_floor_arr = mat4_col_major(model_floor);
+                    render_3d = mesh_gpu.is_some() && mesh_index_count > 0;
+                } else if let Some(tex) = tex_media.as_ref() {
+                    dll.render_rgba(&frame_ctx, &mut dll_rgba_buf);
+                    let _ = tex.upload_sub_2d(
+                        0,
+                        0,
+                        media_dims.0,
+                        media_dims.1,
+                        siftgl::PixelFormat::Rgba,
+                        siftgl::PixelType::U8,
+                        &dll_rgba_buf,
+                    );
                 }
             } else if let Some(vm) = addon_vm.as_ref() {
                 if let Ok(vals) = vm.eval_frame(sim_time, dt, params.speed, params.density, params.custom) {
@@ -698,133 +752,128 @@ pub fn run_gl_worker(
         }
 
         if item.kind == WallpaperKind::Video && !paused {
-            if let Some(pipe) = video_pipe.as_mut() {
+            if let (Some(pipe), Some(tex)) = (video_pipe.as_mut(), tex_media.as_ref()) {
                 if pipe.read_next_frame() {
-                    unsafe {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex_media));
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA8 as i32,
-                            pipe.width as i32,
-                            pipe.height as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&pipe.frame_buf)),
-                        );
-                    }
+                    let _ = tex.upload_sub_2d(
+                        0,
+                        0,
+                        pipe.width,
+                        pipe.height,
+                        siftgl::PixelFormat::Rgba,
+                        siftgl::PixelType::U8,
+                        &pipe.frame_buf,
+                    );
                 }
             }
         }
 
-        unsafe {
-            gl.viewport(0, 0, w_u32 as i32, h_u32 as i32);
-            if render_3d {
-                let (bg_rgb, base_rgb, rim_rgb, _, _, audio_ok) =
-                    resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
-                let (audio_lvl, _) = if audio_ok {
-                    crate::audio::current_level()
-                } else {
-                    (0.0, 0.0)
-                };
-                gl.enable(glow::DEPTH_TEST);
-                gl.clear_color(bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-                gl.use_program(Some(prog_3d));
+        let _ = gl.set_viewport(Viewport {
+            x: 0,
+            y: 0,
+            width: w_u32,
+            height: h_u32,
+        });
 
-                let loc_mvp = gl.get_uniform_location(prog_3d, "u_mvp");
-                let loc_model = gl.get_uniform_location(prog_3d, "u_model");
-                let loc_cam = gl.get_uniform_location(prog_3d, "u_cam_pos");
-                let loc_base = gl.get_uniform_location(prog_3d, "u_base_col");
-                let loc_rim = gl.get_uniform_location(prog_3d, "u_rim_col");
-                let loc_bg = gl.get_uniform_location(prog_3d, "u_bg_col");
+        if render_3d {
+            let (bg_rgb, base_rgb, rim_rgb, _, _, audio_ok) =
+                resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+            let (audio_lvl, _) = if audio_ok {
+                crate::audio::current_level()
+            } else {
+                (0.0, 0.0)
+            };
+            gl.enable(Capability::DepthTest);
+            gl.set_clear_color(ClearColor {
+                r: bg_rgb[0],
+                g: bg_rgb[1],
+                b: bg_rgb[2],
+                a: 1.0,
+            });
+            gl.clear(ClearMask::COLOR | ClearMask::DEPTH);
+            prog_3d.bind();
 
-                gl.uniform_4_f32(loc_cam.as_ref(), cam_pos[0], cam_pos[1], cam_pos[2], sim_time);
-                gl.uniform_4_f32(loc_base.as_ref(), base_rgb[0], base_rgb[1], base_rgb[2], 0.0);
-                gl.uniform_4_f32(
-                    loc_rim.as_ref(),
+            set_u_vec4(&prog_3d, "u_cam_pos", [cam_pos[0], cam_pos[1], cam_pos[2], sim_time]);
+            set_u_vec4(&prog_3d, "u_base_col", [base_rgb[0], base_rgb[1], base_rgb[2], 0.0]);
+            set_u_vec4(
+                &prog_3d,
+                "u_rim_col",
+                [
                     rim_rgb[0],
                     rim_rgb[1],
                     rim_rgb[2],
                     (params.density + audio_lvl * 0.65).clamp(0.0, 1.5),
+                ],
+            );
+
+            // Floor
+            set_u_vec4(&prog_3d, "u_bg_col", [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0]);
+            set_u_mat4(&prog_3d, "u_mvp", &mvp_floor_arr);
+            set_u_mat4(&prog_3d, "u_model", &model_floor_arr);
+            floor_vao.bind();
+            let _ = gl.draw_elements(PrimitiveMode::Triangles, 6, IndexType::U32, 0);
+
+            // 3D Mesh
+            if let Some((vao, _, _)) = mesh_gpu.as_ref() {
+                set_u_vec4(&prog_3d, "u_bg_col", [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0]);
+                set_u_mat4(&prog_3d, "u_mvp", &mvp_mesh_arr);
+                set_u_mat4(&prog_3d, "u_model", &model_mesh_arr);
+                vao.bind();
+                let _ = gl.draw_elements(
+                    PrimitiveMode::Triangles,
+                    mesh_index_count,
+                    IndexType::U32,
+                    0,
                 );
-
-                // Floor
-                gl.uniform_4_f32(loc_bg.as_ref(), bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);
-                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, &mvp_floor_arr);
-                gl.uniform_matrix_4_f32_slice(loc_model.as_ref(), false, &model_floor_arr);
-                gl.bind_vertex_array(Some(floor_vao));
-                gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
-
-                // 3D Mesh
-                gl.uniform_4_f32(loc_bg.as_ref(), bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0);
-                gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, &mvp_mesh_arr);
-                gl.uniform_matrix_4_f32_slice(loc_model.as_ref(), false, &model_mesh_arr);
-                gl.bind_vertex_array(mesh_vao);
-                gl.draw_elements(glow::TRIANGLES, mesh_index_count, glow::UNSIGNED_INT, 0);
-            } else {
-                gl.disable(glow::DEPTH_TEST);
-                gl.clear_color(0.086, 0.086, 0.078, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-                gl.bind_vertex_array(Some(vao_empty));
-
-                let use_media = matches!(item.kind, WallpaperKind::Image | WallpaperKind::Video)
-                    || (item.kind == WallpaperKind::Addon && addon_dll.is_some());
-                if use_media {
-                    gl.use_program(Some(prog_media));
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex_media));
-                    gl.uniform_1_i32(gl.get_uniform_location(prog_media, "u_tex").as_ref(), 0);
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(prog_media, "u_res").as_ref(),
-                        w_u32 as f32,
-                        h_u32 as f32,
-                    );
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(prog_media, "u_media").as_ref(),
-                        media_dims.0 as f32,
-                        media_dims.1 as f32,
-                    );
-                    gl.uniform_1_i32(
-                        gl.get_uniform_location(prog_media, "u_fit").as_ref(),
-                        params.fit.as_u32() as i32,
-                    );
-                } else if item.kind == WallpaperKind::Addon && addon_prog.is_some() {
-                    let p = addon_prog.unwrap();
-                    gl.use_program(Some(p));
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_time").as_ref(), sim_time);
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(p, "u_res").as_ref(),
-                        w_u32 as f32,
-                        h_u32 as f32,
-                    );
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_speed").as_ref(), params.speed);
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_density").as_ref(), params.density);
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon0").as_ref(), addon_uniforms[0]);
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon1").as_ref(), addon_uniforms[1]);
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon2").as_ref(), addon_uniforms[2]);
-                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon3").as_ref(), addon_uniforms[3]);
-                } else {
-                    gl.use_program(Some(prog_shader));
-                    gl.uniform_1_f32(gl.get_uniform_location(prog_shader, "u_time").as_ref(), sim_time);
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(prog_shader, "u_res").as_ref(),
-                        w_u32 as f32,
-                        h_u32 as f32,
-                    );
-                    gl.uniform_1_f32(gl.get_uniform_location(prog_shader, "u_density").as_ref(), params.density);
-                    gl.uniform_1_i32(
-                        gl.get_uniform_location(prog_shader, "u_palette").as_ref(),
-                        params.palette_index() as i32,
-                    );
-                    gl.uniform_1_i32(
-                        gl.get_uniform_location(prog_shader, "u_shader").as_ref(),
-                        shader_index(&item.source) as i32,
-                    );
-                }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
+        } else {
+            gl.disable(Capability::DepthTest);
+            gl.set_clear_color(ClearColor {
+                r: 0.086,
+                g: 0.086,
+                b: 0.078,
+                a: 1.0,
+            });
+            gl.clear(ClearMask::COLOR);
+            vao_empty.bind();
+
+            let use_media = (matches!(item.kind, WallpaperKind::Image | WallpaperKind::Video)
+                || (item.kind == WallpaperKind::Addon && addon_dll.is_some()))
+                && tex_media.is_some();
+
+            if use_media {
+                prog_media.bind();
+                if let Some(tex) = tex_media.as_ref() {
+                    let _ = tex.bind_unit(0);
+                }
+                set_u_i32(&prog_media, "u_tex", 0);
+                set_u_vec2(&prog_media, "u_res", [w_u32 as f32, h_u32 as f32]);
+                set_u_vec2(&prog_media, "u_media", [media_dims.0 as f32, media_dims.1 as f32]);
+                set_u_i32(&prog_media, "u_fit", params.fit.as_u32() as i32);
+            } else if let Some(p) = (item.kind == WallpaperKind::Addon)
+                .then_some(addon_prog.as_ref())
+                .flatten()
+            {
+                p.bind();
+                set_u_f32(p, "u_time", sim_time);
+                set_u_vec2(p, "u_res", [w_u32 as f32, h_u32 as f32]);
+                set_u_f32(p, "u_speed", params.speed);
+                set_u_f32(p, "u_density", params.density);
+                set_u_f32(p, "u_addon0", addon_uniforms[0]);
+                set_u_f32(p, "u_addon1", addon_uniforms[1]);
+                set_u_f32(p, "u_addon2", addon_uniforms[2]);
+                set_u_f32(p, "u_addon3", addon_uniforms[3]);
+            } else {
+                prog_shader.bind();
+                set_u_f32(&prog_shader, "u_time", sim_time);
+                set_u_vec2(&prog_shader, "u_res", [w_u32 as f32, h_u32 as f32]);
+                set_u_f32(&prog_shader, "u_density", params.density);
+                set_u_i32(&prog_shader, "u_palette", params.palette_index() as i32);
+                set_u_i32(&prog_shader, "u_shader", shader_index(&item.source) as i32);
+            }
+            let _ = gl.draw_arrays(PrimitiveMode::Triangles, 0, 3);
+        }
+
+        unsafe {
             let _ = SwapBuffers(hdc);
         }
 
@@ -836,9 +885,25 @@ pub fn run_gl_worker(
         }
     }
 
+    // Explicitly drop siftgl resources before deleting WGL context
     drop(video_pipe);
+    drop(tex_media);
+    drop(mesh_gpu);
+    drop(addon_prog);
+    drop(floor_vao);
+    drop(_floor_vbo);
+    drop(_floor_ebo);
+    drop(vao_empty);
+    drop(prog_3d);
+    drop(prog_media);
+    drop(prog_shader);
+    drop(gl);
+
     unsafe {
-        let _ = wglMakeCurrent(windows::Win32::Graphics::Gdi::HDC::default(), windows::Win32::Graphics::OpenGL::HGLRC::default());
+        let _ = wglMakeCurrent(
+            windows::Win32::Graphics::Gdi::HDC::default(),
+            windows::Win32::Graphics::OpenGL::HGLRC::default(),
+        );
         let _ = wglDeleteContext(hglrc);
         let _ = ReleaseDC(Some(hwnd), hdc);
     }

@@ -1304,8 +1304,8 @@ impl OwpeApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let api_badge = match self.state.settings.graphics_api {
-                                GraphicsApi::OpenGl => "OpenGL",
-                                GraphicsApi::Dx11 => "DX11",
+                                GraphicsApi::OpenGl => "siftgl · OpenGL",
+                                GraphicsApi::Dx11 => "siftx11 · DX11",
                                 GraphicsApi::Dx12 => "siftx12 · DX12",
                                 GraphicsApi::Vulkan => "siftvulkan · Vulkan",
                             };
