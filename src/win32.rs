@@ -21,10 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     PeekMessageW, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, HWND_BOTTOM, MSG, PM_REMOVE,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL,
-    SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_OWNDC, HWND_BOTTOM, MSG,
+    PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SMTO_NORMAL, SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 
@@ -218,12 +218,34 @@ unsafe extern "system" fn host_wnd_proc(
 }
 
 /// Creates a lightweight native Win32 borderless window parented directly inside WorkerW.
+/// Uses `WS_EX_NOREDIRECTIONBITMAP` (ideal for DX12 flip-model and Vulkan swapchains).
 pub fn create_worker_host_window(x: i32, y: i32, width: i32, height: i32) -> Result<HWND, String> {
+    create_worker_host_window_ex(x, y, width, height, true)
+}
+
+/// Creates a WorkerW host window with a standard DWM redirection surface (`CS_OWNDC`, without
+/// `WS_EX_NOREDIRECTIONBITMAP`), required for DX11 bitblt swapchains and WGL OpenGL `SwapBuffers`.
+pub fn create_worker_host_window_legacy(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<HWND, String> {
+    create_worker_host_window_ex(x, y, width, height, false)
+}
+
+fn create_worker_host_window_ex(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    no_redirection_bitmap: bool,
+) -> Result<HWND, String> {
     let worker = find_worker_w()
         .ok_or_else(|| "Could not locate Windows WorkerW desktop host".to_string())?;
 
     let class_w = to_wide(HOST_CLASS_NAME);
-    let title_w = to_wide("OWPE DX12 Wallpaper");
+    let title_w = to_wide("OWPE Wallpaper Host");
 
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None)
@@ -232,6 +254,7 @@ pub fn create_worker_host_window(x: i32, y: i32, width: i32, height: i32) -> Res
 
         REGISTER_CLASS.call_once(|| {
             let wc = WNDCLASSW {
+                style: CS_OWNDC,
                 lpfnWndProc: Some(host_wnd_proc),
                 hInstance: hinstance,
                 lpszClassName: PCWSTR(class_w.as_ptr()),
@@ -243,8 +266,14 @@ pub fn create_worker_host_window(x: i32, y: i32, width: i32, height: i32) -> Res
         let mut pt = POINT { x, y };
         let _ = MapWindowPoints(None, Some(worker), std::slice::from_mut(&mut pt));
 
+        let ex_style = if no_redirection_bitmap {
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        };
+
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            ex_style,
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,

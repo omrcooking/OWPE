@@ -190,7 +190,7 @@ pub fn run_dx11_worker(
     let w_u32 = width.max(1) as u32;
     let h_u32 = height.max(1) as u32;
 
-    let hwnd = match win32::create_worker_host_window(x, y, width, height) {
+    let hwnd = match win32::create_worker_host_window_legacy(x, y, width, height) {
         Ok(h) => h,
         Err(e) => {
             let _ = init_tx.send(Err(e));
