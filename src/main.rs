@@ -1736,11 +1736,6 @@ impl OwpeApp {
                             .show(ui, |ui| {
                                 for (idx, wp) in filtered.iter().enumerate() {
                                     let is_selected = wp.id == self.selected_wallpaper_id;
-                                    let is_live = self
-                                        .state
-                                        .assignments
-                                        .values()
-                                        .any(|a| a.wallpaper_id == wp.id);
 
                                     let (card_rect, resp) = ui.allocate_exact_size(
                                         Vec2::new(card_w, 152.0),
@@ -1762,21 +1757,6 @@ impl OwpeApp {
                                         Vec2::new(card_w, 96.0),
                                     );
                                     self.draw_schematic_preview(p, thumb_rect, wp, 1.2);
-
-                                    if is_live {
-                                        let badge = Rect::from_min_size(
-                                            Pos2::new(thumb_rect.right() - 42.0, thumb_rect.top() + 6.0),
-                                            Vec2::new(36.0, 16.0),
-                                        );
-                                        p.rect_filled(badge, 2.0, tokens::STATUS_ACTIVE);
-                                        p.text(
-                                            badge.center(),
-                                            Align2::CENTER_CENTER,
-                                            "LIVE",
-                                            FontId::monospace(9.5),
-                                            tokens::ACCENT_INK,
-                                        );
-                                    }
 
                                     p.text(
                                         Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 10.0),
