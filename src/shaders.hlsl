@@ -58,14 +58,16 @@ void get_palette(uint idx, out float3 bg, out float3 fg, out float3 muted, out f
 }
 
 float hash21(float2 p) {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
+    int2 ip = (int2)floor(p + 0.5);
+    uint n = (uint)(ip.x * 374761393 + ip.y * 668265263);
+    n = (n ^ (n >> 13)) * 1274126177u;
+    n = n ^ (n >> 16);
+    return (float)(n & 0x00FFFFFFu) / 16777216.0;
 }
 
 float noise2(float2 p) {
     float2 i = floor(p);
-    float2 f = frac(p);
+    float2 f = p - i;
     float2 u = f * f * (3.0 - 2.0 * f);
     float a = hash21(i);
     float b = hash21(i + float2(1.0, 0.0));
