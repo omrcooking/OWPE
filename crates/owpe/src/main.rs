@@ -2121,6 +2121,10 @@ impl eframe::App for OwpeApp {
 }
 
 fn main() -> eframe::Result<()> {
+    let Some(_single_instance) = win32::acquire_single_instance() else {
+        return Ok(());
+    };
+
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     let mut viewport = ViewportBuilder::default()
