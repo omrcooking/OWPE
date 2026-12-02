@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use std::sync::Once;
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MapWindowPoints, HDC, HMONITOR, MONITORINFOEXW,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -15,13 +17,13 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, SendMessageTimeoutW, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
-    HWND_BOTTOM, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SMTO_NORMAL, SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    PeekMessageW, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, HWND_BOTTOM, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPIF_SENDCHANGE,
+    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,14 +103,13 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
 
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(callback),
             LPARAM(&mut monitors as *mut _ as isize),
         );
     }
 
-    // Sort primary first, then left-to-right
     monitors.sort_by(|a, b| b.primary.cmp(&a.primary).then(a.x.cmp(&b.x)));
     for (i, m) in monitors.iter_mut().enumerate() {
         m.index = i + 1;
@@ -119,7 +120,6 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
 }
 
 /// Locates the Windows desktop WorkerW host behind desktop icons.
-/// Handles both Windows 10/11 classic WorkerW sibling layout and Windows 11 24H2 Progman child layout.
 pub fn find_worker_w() -> Option<HWND> {
     unsafe {
         let progman_cls = to_wide("Progman");
@@ -128,7 +128,6 @@ pub fn find_worker_w() -> Option<HWND> {
             return None;
         }
 
-        // Ask Progman to spawn the WorkerW behind desktop icons
         let mut result: usize = 0;
         let _ = SendMessageTimeoutW(
             progman,
@@ -149,22 +148,20 @@ pub fn find_worker_w() -> Option<HWND> {
             Some(&mut result),
         );
 
-        // Pass 1: Classic Win10/11 layout — find top-level window containing SHELLDLL_DefView,
-        // then find the WorkerW immediately after it.
         let mut worker_w = HWND::default();
         unsafe extern "system" fn enum_proc(top_handle: HWND, lparam: LPARAM) -> BOOL {
             let shell_cls = to_wide("SHELLDLL_DefView");
             let worker_cls = to_wide("WorkerW");
             if let Ok(def_view) = FindWindowExW(
-                top_handle,
-                HWND::default(),
+                Some(top_handle),
+                None,
                 PCWSTR(shell_cls.as_ptr()),
                 PCWSTR::null(),
             ) {
                 if !def_view.0.is_null() {
                     if let Ok(w) = FindWindowExW(
-                        HWND::default(),
-                        top_handle,
+                        None,
+                        Some(top_handle),
                         PCWSTR(worker_cls.as_ptr()),
                         PCWSTR::null(),
                     ) {
@@ -187,11 +184,10 @@ pub fn find_worker_w() -> Option<HWND> {
             return Some(worker_w);
         }
 
-        // Pass 2: Windows 11 24H2+ raised desktop — WorkerW may be a direct child of Progman
         let worker_cls = to_wide("WorkerW");
         if let Ok(child_worker) = FindWindowExW(
-            progman,
-            HWND::default(),
+            Some(progman),
+            None,
             PCWSTR(worker_cls.as_ptr()),
             PCWSTR::null(),
         ) {
@@ -200,79 +196,105 @@ pub fn find_worker_w() -> Option<HWND> {
             }
         }
 
-        // Fallback: Progman itself
         Some(progman)
     }
 }
 
-/// Attaches a borderless window to the desktop WorkerW host at the given virtual screen rectangle.
-pub fn attach_window_to_desktop(hwnd_raw: isize, x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let worker = find_worker_w().ok_or_else(|| "Could not locate Windows WorkerW desktop host".to_string())?;
+static REGISTER_CLASS: Once = Once::new();
+const HOST_CLASS_NAME: &str = "OWPE_DX12_WALLPAPER_HOST";
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Creates a lightweight native Win32 borderless window parented directly inside WorkerW.
+pub fn create_worker_host_window(x: i32, y: i32, width: i32, height: i32) -> Result<HWND, String> {
+    let worker = find_worker_w()
+        .ok_or_else(|| "Could not locate Windows WorkerW desktop host".to_string())?;
+
+    let class_w = to_wide(HOST_CLASS_NAME);
+    let title_w = to_wide("OWPE DX12 Wallpaper");
 
     unsafe {
-        // Strip chrome and mark as non-activating child tool window
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let cleaned_style = (style
-            & !(WS_CAPTION.0 as isize)
-            & !(WS_THICKFRAME.0 as isize)
-            & !(WS_BORDER.0 as isize)
-            & !(WS_DLGFRAME.0 as isize)
-            & !(WS_POPUP.0 as isize))
-            | (WS_CHILD.0 as isize)
-            | (WS_VISIBLE.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned_style);
+        let hinstance: HINSTANCE = GetModuleHandleW(None)
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
+            .into();
 
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let cleaned_ex = (ex_style & !(WS_EX_APPWINDOW.0 as isize))
-            | (WS_EX_TOOLWINDOW.0 as isize)
-            | (WS_EX_NOACTIVATE.0 as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleaned_ex);
+        REGISTER_CLASS.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(host_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
 
-        let _ = SetParent(hwnd, worker);
-
-        // Convert screen coordinates to WorkerW client coordinates
         let mut pt = POINT { x, y };
-        let _ = MapWindowPoints(HWND::default(), worker, std::slice::from_mut(&mut pt));
+        let _ = MapWindowPoints(None, Some(worker), std::slice::from_mut(&mut pt));
 
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_POPUP,
             pt.x,
             pt.y,
             width.max(1),
             height.max(1),
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            Some(worker),
+            None,
+            Some(hinstance),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+        let _ = SetParent(hwnd, Some(worker));
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            pt.x,
+            pt.y,
+            width.max(1),
+            height.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
 
-    Ok(())
+        Ok(hwnd)
+    }
 }
 
-/// Hides a wallpaper window and detaches it cleanly from WorkerW.
-pub fn detach_window_from_desktop(hwnd_raw: isize) {
-    let hwnd = HWND(hwnd_raw as *mut _);
+pub fn destroy_worker_host_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
-        let _ = SetParent(hwnd, HWND::default());
+        let _ = SetParent(hwnd, None);
+        let _ = DestroyWindow(hwnd);
     }
 }
 
-/// Triggers Windows to repaint the standard desktop wallpaper after stopping OWPE.
+pub fn pump_thread_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 pub fn refresh_desktop_wallpaper() {
     unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            None,
-            SPIF_SENDCHANGE,
-        );
+        let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, SPIF_SENDCHANGE);
     }
 }
 
-/// Returns true if another application is running fullscreen (games, video players, presentations).
-pub fn is_fullscreen_app_active(own_studio_hwnd: Option<isize>) -> bool {
+pub fn is_fullscreen_app_active() -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_BUSY
@@ -287,20 +309,19 @@ pub fn is_fullscreen_app_active(own_studio_hwnd: Option<isize>) -> bool {
         if fg.0.is_null() {
             return false;
         }
-        if let Some(own) = own_studio_hwnd {
-            if fg.0 as isize == own {
-                return false;
-            }
-        }
 
-        // Ignore desktop shell windows
         let mut cls_buf = [0u16; 128];
         let len = GetClassNameW(fg, &mut cls_buf) as usize;
         if len > 0 {
             let cls = String::from_utf16_lossy(&cls_buf[..len]);
             if matches!(
                 cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | HOST_CLASS_NAME
             ) {
                 return false;
             }
@@ -334,7 +355,7 @@ pub fn is_autostart_enabled() -> bool {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
-            0,
+            Some(0),
             KEY_READ,
             &mut hkey,
         )
@@ -366,7 +387,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
-            0,
+            Some(0),
             KEY_WRITE,
             &mut hkey,
         )
@@ -379,11 +400,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
                 .map_err(|e| format!("Cannot resolve executable path: {e}"))?;
             let cmd = format!("\"{}\" --minimized", exe.display());
             let wide = to_wide(&cmd);
-            let bytes: &[u8] = std::slice::from_raw_parts(
-                wide.as_ptr() as *const u8,
-                wide.len() * 2,
-            );
-            RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes))
+            let bytes: &[u8] =
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes))
                 .ok()
                 .map_err(|e| format!("Failed to write autostart value: {e}"))
         } else {
@@ -392,7 +411,6 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         };
 
         let _ = RegCloseKey(hkey);
-        let _ = PWSTR::null();
         res
     }
 }

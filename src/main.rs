@@ -1,110 +1,60 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
-mod player;
-mod protocol;
-mod ui;
+mod dx12_engine;
 mod win32;
 
-use config::{AppState, MonitorAssignment, WallpaperItem, WallpaperParams};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::time::Duration;
-use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
-use tao::window::{Window, WindowBuilder};
+use config::{AppState, FitMode, MonitorAssignment, WallpaperItem, WallpaperKind, WallpaperParams};
+use dx12_engine::Dx12Engine;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
+    ViewportCommand,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use wry::{Rect, WebContext, WebViewBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+mod tokens {
+    use eframe::egui::Color32;
+
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(0xF4, 0xF2, 0xED);
+    pub const BG_SURFACE: Color32 = Color32::from_rgb(0xFA, 0xF9, 0xF6);
+    pub const BG_SUBTLE: Color32 = Color32::from_rgb(0xEA, 0xE6, 0xDD);
+    pub const BG_STAGE: Color32 = Color32::from_rgb(0x17, 0x17, 0x15);
+
+    pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(0xD6, 0xD1, 0xC6);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(0xB5, 0xAF, 0xA2);
+
+    pub const INK_PRIMARY: Color32 = Color32::from_rgb(0x18, 0x18, 0x16);
+    pub const INK_SECONDARY: Color32 = Color32::from_rgb(0x52, 0x4F, 0x48);
+    pub const INK_MUTED: Color32 = Color32::from_rgb(0x76, 0x72, 0x68);
+
+    pub const ACCENT: Color32 = Color32::from_rgb(0xD9, 0x43, 0x26);
+    pub const ACCENT_INK: Color32 = Color32::from_rgb(0xFA, 0xF9, 0xF6);
+
+    pub const STATUS_ACTIVE: Color32 = Color32::from_rgb(0x25, 0x6F, 0x44);
+    pub const STATUS_ERROR: Color32 = Color32::from_rgb(0xB5, 0x2B, 0x22);
+    pub const STATUS_ERROR_BG: Color32 = Color32::from_rgb(0xF9, 0xE9, 0xE7);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterKind {
+    All,
+    Shader,
+    Video,
+    Image,
+}
 
 #[derive(Debug)]
-enum UserEvent {
-    Ipc(String),
-    TrayMenu(String),
-    TrayRestore,
-    CheckFullscreen,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum IpcCommand {
-    Init,
-    ApplyWallpaper {
-        target: String,
-        wallpaper_id: String,
-        params: WallpaperParams,
-    },
-    UpdateParams {
-        wallpaper_id: String,
-        target: String,
-        params: WallpaperParams,
-    },
-    ImportFile,
-    ImportUrl {
-        url: String,
-        title: Option<String>,
-    },
-    RemoveWallpaper {
-        wallpaper_id: String,
-    },
+enum TrayAction {
+    Show,
+    TogglePause,
     StopAll,
-    TogglePauseAll,
-    UpdateSettings {
-        auto_pause_fullscreen: Option<bool>,
-        minimize_to_tray: Option<bool>,
-        target_fps: Option<u32>,
-        span_all_monitors: Option<bool>,
-    },
-    SetAutostart {
-        enabled: bool,
-    },
-    WindowDrag,
-    WindowMinimize,
-    WindowToggleMaximize,
-    WindowClose,
-}
-
-#[derive(Debug, Serialize)]
-struct UiSnapshot {
-    state: AppState,
-    monitors: Vec<win32::MonitorInfo>,
-    virtual_bounds: win32::VirtualDesktopBounds,
-    global_paused: bool,
-    auto_paused: bool,
-    autostart: bool,
-}
-
-struct WallpaperHost {
-    _window: Window,
-    webview: wry::WebView,
-    hwnd: isize,
-}
-
-impl WallpaperHost {
-    fn push_state(&self, item: &WallpaperItem, params: &WallpaperParams, paused: bool, fps: u32) {
-        let payload = serde_json::json!({
-            "kind": item.kind,
-            "source": item.source,
-            "paused": paused,
-            "fps": fps,
-            "params": params,
-        });
-        let js = format!("window.__OWPE_SET_STATE__ && window.__OWPE_SET_STATE__({payload});");
-        let _ = self.webview.evaluate_script(&js);
-    }
-
-    fn set_paused(&self, paused: bool) {
-        let js = format!("window.__OWPE_SET_PAUSED__ && window.__OWPE_SET_PAUSED__({paused});");
-        let _ = self.webview.evaluate_script(&js);
-    }
-}
-
-impl Drop for WallpaperHost {
-    fn drop(&mut self) {
-        win32::detach_window_from_desktop(self.hwnd);
-    }
+    Quit,
 }
 
 fn build_tray_icon() -> Icon {
@@ -114,17 +64,17 @@ fn build_tray_icon() -> Icon {
         for x in 0..size {
             let idx = (y * size + x) * 4;
             let border = x < 2 || y < 2 || x >= size - 2 || y >= size - 2;
-            let accent = x >= 18 && x <= 26 && y >= 5 && y <= 13;
-            let inner_frame = (x == 7 || x == 24) && y >= 15 && y <= 25
-                || (y == 15 || y == 25) && x >= 7 && x <= 24;
+            let accent = (18..=26).contains(&x) && (5..=13).contains(&y);
+            let inner = ((x == 7 || x == 24) && (15..=25).contains(&y))
+                || ((y == 15 || y == 25) && (7..=24).contains(&x));
             let (r, g, b, a) = if accent {
-                (0xD9, 0x43, 0x26, 0xFF) // Signal Vermilion
+                (0xD9, 0x43, 0x26, 0xFF)
             } else if border {
                 (0x3A, 0x38, 0x34, 0xFF)
-            } else if inner_frame {
+            } else if inner {
                 (0xF4, 0xF2, 0xED, 0xFF)
             } else {
-                (0x18, 0x18, 0x16, 0xFF) // Carbon ink
+                (0x18, 0x18, 0x16, 0xFF)
             };
             rgba[idx] = r;
             rgba[idx + 1] = g;
@@ -133,6 +83,41 @@ fn build_tray_icon() -> Icon {
         }
     }
     Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 icon")
+}
+
+fn palette_colors(name: &str) -> (Color32, Color32, Color32, Color32) {
+    match name {
+        "paper" => (
+            Color32::from_rgb(0xF2, 0xEF, 0xE8),
+            Color32::from_rgb(0x1B, 0x1A, 0x18),
+            Color32::from_rgb(0xCF, 0xC9, 0xBC),
+            Color32::from_rgb(0xD9, 0x43, 0x26),
+        ),
+        "slate" => (
+            Color32::from_rgb(0x14, 0x19, 0x1F),
+            Color32::from_rgb(0xDC, 0xE3, 0xEA),
+            Color32::from_rgb(0x2A, 0x36, 0x42),
+            Color32::from_rgb(0xE0, 0x7A, 0x3F),
+        ),
+        "amber" => (
+            Color32::from_rgb(0x12, 0x11, 0x0E),
+            Color32::from_rgb(0xF0, 0xB4, 0x4B),
+            Color32::from_rgb(0x33, 0x2C, 0x1E),
+            Color32::from_rgb(0xE8, 0x6A, 0x2C),
+        ),
+        "moss" => (
+            Color32::from_rgb(0x15, 0x1A, 0x16),
+            Color32::from_rgb(0xD8, 0xE0, 0xD5),
+            Color32::from_rgb(0x2B, 0x36, 0x2E),
+            Color32::from_rgb(0xC9, 0x6A, 0x3B),
+        ),
+        _ => (
+            Color32::from_rgb(0x16, 0x16, 0x14),
+            Color32::from_rgb(0xE6, 0xE2, 0xD8),
+            Color32::from_rgb(0x3D, 0x3B, 0x36),
+            Color32::from_rgb(0xD9, 0x43, 0x26),
+        ),
+    }
 }
 
 fn resolve_target_rect(
@@ -149,620 +134,1303 @@ fn resolve_target_rect(
         .map(|m| (m.x, m.y, m.width, m.height))
 }
 
-fn create_wallpaper_host(
-    event_loop: &EventLoopWindowTarget<UserEvent>,
-    web_context: &mut WebContext,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    item: &WallpaperItem,
-    params: &WallpaperParams,
-    paused: bool,
-    fps: u32,
-) -> Result<WallpaperHost, String> {
-    let w_u32 = width.max(1) as u32;
-    let h_u32 = height.max(1) as u32;
-
-    let window = WindowBuilder::new()
-        .with_title("OWPE Desktop Layer")
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_visible(false)
-        .with_skip_taskbar(true)
-        .with_inner_size(PhysicalSize::new(w_u32, h_u32))
-        .with_position(PhysicalPosition::new(x, y))
-        .build(event_loop)
-        .map_err(|e| format!("Failed to create wallpaper window: {e}"))?;
-
-    let initial_payload = serde_json::json!({
-        "kind": item.kind,
-        "source": item.source,
-        "paused": paused,
-        "fps": fps,
-        "params": params,
-    });
-    let init_script = format!(
-        "window.addEventListener('DOMContentLoaded', () => {{ \
-            if (window.__OWPE_SET_STATE__) window.__OWPE_SET_STATE__({initial_payload}); \
-        }});"
-    );
-
-    // IMPORTANT: Build WebView2 BEFORE reparenting HWND into explorer.exe's WorkerW,
-    // otherwise CreateCoreWebView2Controller fails with E_INVALIDARG (0x80070057).
-    let webview = WebViewBuilder::with_web_context(web_context)
-        .with_custom_protocol("owpe".into(), |_id, req| {
-            protocol::handle_owpe_protocol(req)
-        })
-        .with_initialization_script(&init_script)
-        .with_url("owpe://localhost/player")
-        .with_autoplay(true)
-        .build(&window)
-        .map_err(|e| format!("Failed to create wallpaper WebView2: {e}"))?;
-
-    let hwnd = window.hwnd();
-    win32::attach_window_to_desktop(hwnd, x, y, width, height)?;
-
-    let _ = webview.set_bounds(Rect {
-        position: PhysicalPosition::new(0, 0).into(),
-        size: PhysicalSize::new(w_u32, h_u32).into(),
-    });
-
-    Ok(WallpaperHost {
-        _window: window,
-        webview,
-        hwnd,
-    })
-}
-
-fn push_ui_sync(
-    studio_webview: &wry::WebView,
-    state: &AppState,
-    monitors: &[win32::MonitorInfo],
-    vb: win32::VirtualDesktopBounds,
-    global_paused: bool,
-    auto_paused: bool,
-) {
-    let snapshot = UiSnapshot {
-        state: state.clone(),
-        monitors: monitors.to_vec(),
-        virtual_bounds: vb,
-        global_paused,
-        auto_paused,
-        autostart: win32::is_autostart_enabled(),
-    };
-    if let Ok(json) = serde_json::to_string(&snapshot) {
-        let js = format!("window.__OWPE_SYNC__ && window.__OWPE_SYNC__({json});");
-        let _ = studio_webview.evaluate_script(&js);
-    }
-}
-
-fn push_ui_error(studio_webview: &wry::WebView, msg: &str) {
-    if let Ok(json) = serde_json::to_string(msg) {
-        let js = format!("window.__OWPE_ERROR__ && window.__OWPE_ERROR__({json});");
-        let _ = studio_webview.evaluate_script(&js);
-    }
-}
-
-fn main() {
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
-
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    // System tray setup
-    let tray_menu = Menu::new();
-    let item_show = MenuItem::with_id("show", "Open OWPE Studio", true, None);
-    let item_pause = MenuItem::with_id("pause", "Pause / Resume Wallpapers", true, None);
-    let item_stop = MenuItem::with_id("stop", "Stop Desktop Wallpaper", true, None);
-    let item_quit = MenuItem::with_id("quit", "Quit OWPE", true, None);
-    let _ = tray_menu.append_items(&[&item_show, &item_pause, &item_stop, &item_quit]);
-
-    let _tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu))
-        .with_tooltip("OWPE — Open Wallpaper Engine")
-        .with_icon(build_tray_icon())
-        .build()
-        .ok();
-
-    // Forward tray events into tao event loop
-    let menu_proxy = proxy.clone();
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        let _ = menu_proxy.send_event(UserEvent::TrayMenu(ev.id.0));
-    }));
-
-    let tray_proxy = proxy.clone();
-    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = ev
-        {
-            let _ = tray_proxy.send_event(UserEvent::TrayRestore);
+fn configure_theme(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\bahnschrift.ttf") {
+        fonts
+            .font_data
+            .insert("bahnschrift".into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+            fam.insert(0, "bahnschrift".into());
         }
-    }));
-
-    // Periodic fullscreen detector thread (every 1.5s)
-    let fs_proxy = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(1500));
-        if fs_proxy.send_event(UserEvent::CheckFullscreen).is_err() {
+    }
+    for mono_path in [
+        "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(mono_path) {
+            fonts
+                .font_data
+                .insert("win_mono".into(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+                fam.insert(0, "win_mono".into());
+            }
             break;
         }
-    });
+    }
+    ctx.set_fonts(fonts);
 
-    // Main Studio Window (frameless for custom title bar)
-    let studio_window = WindowBuilder::new()
-        .with_title("OWPE — Open Wallpaper Engine")
-        .with_decorations(false)
-        .with_inner_size(LogicalSize::new(1180.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(360.0, 520.0))
-        .with_visible(!start_minimized)
-        .build(&event_loop)
-        .expect("Failed to create OWPE Studio window");
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::light();
+    style.visuals.panel_fill = tokens::BG_CANVAS;
+    style.visuals.window_fill = tokens::BG_SURFACE;
+    style.visuals.extreme_bg_color = tokens::BG_SURFACE;
+    style.visuals.faint_bg_color = tokens::BG_SUBTLE;
+    style.visuals.selection.bg_fill = tokens::ACCENT;
+    style.visuals.selection.stroke = Stroke::new(1.0, tokens::ACCENT_INK);
+    style.visuals.widgets.noninteractive.bg_fill = tokens::BG_SURFACE;
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens::INK_PRIMARY);
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, tokens::BORDER_HAIRLINE);
+    style.visuals.widgets.inactive.bg_fill = tokens::BG_SURFACE;
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, tokens::INK_PRIMARY);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, tokens::BORDER_STRONG);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+    style.visuals.widgets.hovered.bg_fill = tokens::BG_SUBTLE;
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, tokens::INK_PRIMARY);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, tokens::INK_PRIMARY);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+    style.visuals.widgets.active.bg_fill = tokens::INK_PRIMARY;
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, tokens::BG_SURFACE);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(2);
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    ctx.set_style(style);
+}
 
-    let studio_hwnd = studio_window.hwnd();
-    let ipc_proxy = proxy.clone();
+struct OwpeApp {
+    state: AppState,
+    monitors: Vec<win32::MonitorInfo>,
+    virtual_bounds: win32::VirtualDesktopBounds,
+    engine: Dx12Engine,
+    selected_monitor_id: String,
+    selected_wallpaper_id: String,
+    filter: FilterKind,
+    search_query: String,
+    global_paused: bool,
+    auto_paused: bool,
+    autostart: bool,
+    error_banner: Option<String>,
+    last_fs_check: Instant,
+    preview_time: f32,
+    last_frame: Instant,
+    tray_rx: Receiver<TrayAction>,
+    _tray_icon: Option<TrayIcon>,
+    allow_close: Arc<AtomicBool>,
+}
 
-    let webview_data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("OWPE")
-        .join("WebView2");
-    let mut web_context = WebContext::new(Some(webview_data_dir));
+impl OwpeApp {
+    fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+        configure_theme(&cc.egui_ctx);
 
-    let studio_webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_custom_protocol("owpe".into(), |_id, req| {
-            protocol::handle_owpe_protocol(req)
-        })
-        .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
-        })
-        .with_url("owpe://localhost/studio")
-        .with_autoplay(true)
-        .build(&studio_window)
-        .expect("Failed to create OWPE Studio WebView2");
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let tray_menu = Menu::new();
+        let item_show = MenuItem::with_id("show", "Open OWPE Studio", true, None);
+        let item_pause = MenuItem::with_id("pause", "Pause / Resume Wallpapers", true, None);
+        let item_stop = MenuItem::with_id("stop", "Stop Desktop Wallpaper", true, None);
+        let item_quit = MenuItem::with_id("quit", "Quit OWPE", true, None);
+        let _ = tray_menu.append_items(&[&item_show, &item_pause, &item_stop, &item_quit]);
 
-    let mut state = AppState::load();
-    let mut monitors = win32::enumerate_monitors();
-    let mut virtual_bounds = win32::get_virtual_desktop_bounds();
-    let mut hosts: HashMap<String, WallpaperHost> = HashMap::new();
-    let mut global_paused = false;
-    let mut auto_paused = false;
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu))
+            .with_tooltip("OWPE — Native DirectX 12 Wallpaper Engine")
+            .with_icon(build_tray_icon())
+            .build()
+            .ok();
 
-    // Restore saved wallpaper assignments on launch
-    let initial_assignments = state.assignments.clone();
-    for (target, assign) in initial_assignments {
-        if let Some(item) = state.library.iter().find(|w| w.id == assign.wallpaper_id) {
-            if let Some((x, y, w, h)) = resolve_target_rect(&target, &monitors, virtual_bounds) {
-                if let Ok(host) = create_wallpaper_host(
-                    &event_loop,
-                    &mut web_context,
-                    x,
-                    y,
-                    w,
-                    h,
-                    item,
-                    &assign.params,
-                    assign.paused,
-                    state.settings.target_fps,
-                ) {
-                    hosts.insert(target, host);
+        let menu_tx = tray_tx.clone();
+        let menu_ctx = cc.egui_ctx.clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let act = match ev.id.0.as_str() {
+                "show" => Some(TrayAction::Show),
+                "pause" => Some(TrayAction::TogglePause),
+                "stop" => Some(TrayAction::StopAll),
+                "quit" => Some(TrayAction::Quit),
+                _ => None,
+            };
+            if let Some(a) = act {
+                let _ = menu_tx.send(a);
+                menu_ctx.request_repaint();
+            }
+        }));
+
+        let click_tx = tray_tx.clone();
+        let click_ctx = cc.egui_ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                let _ = click_tx.send(TrayAction::Show);
+                click_ctx.request_repaint();
+            }
+        }));
+
+        let state = AppState::load();
+        let monitors = win32::enumerate_monitors();
+        let virtual_bounds = win32::get_virtual_desktop_bounds();
+        let mut engine = Dx12Engine::new();
+        let mut error_banner = None;
+
+        // Restore previously active DX12 wallpapers on startup
+        for (target, assign) in &state.assignments {
+            if let Some(item) = state.library.iter().find(|w| w.id == assign.wallpaper_id) {
+                if let Some(rect) = resolve_target_rect(target, &monitors, virtual_bounds) {
+                    if let Err(err) = engine.apply(
+                        target,
+                        rect,
+                        item.clone(),
+                        assign.params.clone(),
+                        assign.paused,
+                        state.settings.target_fps,
+                    ) {
+                        error_banner = Some(err);
+                    }
+                }
+            }
+        }
+
+        let selected_monitor_id = monitors
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| "monitor-1".into());
+        let selected_wallpaper_id = state
+            .library
+            .first()
+            .map(|w| w.id.clone())
+            .unwrap_or_default();
+
+        if start_minimized {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        Self {
+            state,
+            monitors,
+            virtual_bounds,
+            engine,
+            selected_monitor_id,
+            selected_wallpaper_id,
+            filter: FilterKind::All,
+            search_query: String::new(),
+            global_paused: false,
+            auto_paused: false,
+            autostart: win32::is_autostart_enabled(),
+            error_banner,
+            last_fs_check: Instant::now(),
+            preview_time: 0.0,
+            last_frame: Instant::now(),
+            tray_rx,
+            _tray_icon: tray_icon,
+            allow_close: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn target_key(&self) -> String {
+        if self.state.settings.span_all_monitors {
+            "span".to_string()
+        } else {
+            self.selected_monitor_id.clone()
+        }
+    }
+
+    fn selected_wallpaper(&self) -> Option<&WallpaperItem> {
+        self.state
+            .library
+            .iter()
+            .find(|w| w.id == self.selected_wallpaper_id)
+    }
+
+    fn apply_selected(&mut self) {
+        self.monitors = win32::enumerate_monitors();
+        self.virtual_bounds = win32::get_virtual_desktop_bounds();
+
+        let Some(item) = self.selected_wallpaper().cloned() else {
+            return;
+        };
+        let target = self.target_key();
+        let Some(rect) = resolve_target_rect(&target, &self.monitors, self.virtual_bounds) else {
+            self.error_banner = Some("Target monitor could not be resolved.".into());
+            return;
+        };
+
+        if target == "span" {
+            self.state.assignments.retain(|k, _| k == "span");
+        } else {
+            self.state.assignments.remove("span");
+        }
+
+        let params = item.params.clone();
+        match self.engine.apply(
+            &target,
+            rect,
+            item.clone(),
+            params.clone(),
+            self.global_paused || self.auto_paused,
+            self.state.settings.target_fps,
+        ) {
+            Ok(()) => {
+                self.error_banner = None;
+                self.state.assignments.insert(
+                    target,
+                    MonitorAssignment {
+                        wallpaper_id: item.id,
+                        paused: false,
+                        params,
+                    },
+                );
+                let _ = self.state.save();
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+            }
+        }
+    }
+
+    fn push_live_params(&mut self, wp_id: &str, params: WallpaperParams) {
+        if let Some(lib) = self.state.library.iter_mut().find(|w| w.id == wp_id) {
+            lib.params = params.clone();
+        }
+        let target = self.target_key();
+        if let Some(assign) = self.state.assignments.get_mut(&target) {
+            if assign.wallpaper_id == wp_id {
+                assign.params = params.clone();
+                if let Some(item) = self.state.library.iter().find(|w| w.id == wp_id).cloned() {
+                    self.engine.update_params(
+                        &target,
+                        item,
+                        params,
+                        self.state.settings.target_fps,
+                    );
+                }
+            }
+        }
+        let _ = self.state.save();
+    }
+
+    fn draw_schematic_preview(&self, painter: &egui::Painter, rect: Rect, wp: &WallpaperItem, t: f32) {
+        let (bg, fg, muted, accent) = palette_colors(&wp.params.palette);
+        painter.rect_filled(rect, 0.0, bg);
+
+        if wp.kind != WallpaperKind::Shader {
+            painter.rect_stroke(
+                rect.shrink(12.0),
+                0.0,
+                Stroke::new(1.0, muted),
+                StrokeKind::Inside,
+            );
+            let label = match wp.kind {
+                WallpaperKind::Video => "VIDEO · DX12",
+                WallpaperKind::Image => "IMAGE · DX12",
+                WallpaperKind::Shader => "SHADER",
+            };
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(11.0),
+                fg,
+            );
+            return;
+        }
+
+        let w = rect.width();
+        let h = rect.height();
+        let origin = rect.min;
+
+        match wp.source.as_str() {
+            "topo-contour" => {
+                for i in 0..7 {
+                    let is_major = i % 3 == 0;
+                    let stroke = Stroke::new(if is_major { 1.5 } else { 1.0 }, if is_major { accent } else { fg.gamma_multiply(0.38) });
+                    let mut pts = Vec::with_capacity(28);
+                    for s in 0..=27 {
+                        let nx = s as f32 / 27.0;
+                        let x = origin.x + nx * w;
+                        let y = origin.y + h * 0.5
+                            + (nx * 6.0 + i as f32 * 0.7 + t * 0.7).sin() * (h * 0.16)
+                            + (i as f32 - 3.0) * (h * 0.11);
+                        pts.push(Pos2::new(x, y.clamp(rect.top(), rect.bottom())));
+                    }
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+            }
+            "sun-study" => {
+                for i in 0..6 {
+                    let x0 = origin.x + (i as f32 / 6.0) * w + ((t * 12.0) % (w / 6.0));
+                    painter.line_segment(
+                        [Pos2::new(x0, rect.top()), Pos2::new(x0 - h * 0.35, rect.bottom())],
+                        Stroke::new(6.0, fg.gamma_multiply(0.10)),
+                    );
+                }
+                let center = Pos2::new(origin.x + w * 0.7, origin.y + h * 0.5);
+                let rad = h * 0.28;
+                painter.circle_stroke(center, rad, Stroke::new(1.0, muted));
+                let a = t * 0.4;
+                let sun = Pos2::new(center.x + a.cos() * rad, center.y + a.sin() * rad);
+                painter.line_segment([center, sun], Stroke::new(1.2, accent));
+                painter.circle_filled(sun, 3.5, accent);
+            }
+            "oscilloscope" => {
+                let mut pts = Vec::with_capacity(64);
+                for i in 0..=63 {
+                    let nx = i as f32 / 63.0;
+                    let x = origin.x + nx * w;
+                    let y = origin.y + h * 0.5
+                        + (nx * 18.0 + t * 2.2).sin() * (h * 0.22) * (nx * 6.28 - t * 0.6).cos();
+                    pts.push(Pos2::new(x, y));
+                }
+                painter.add(egui::Shape::line(pts, Stroke::new(1.6, fg)));
+            }
+            "rain-glass" => {
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left(), origin.y + h * 0.65),
+                        Pos2::new(rect.right(), origin.y + h * 0.65),
+                    ],
+                    Stroke::new(1.0, muted),
+                );
+                for i in 0..18 {
+                    let x = origin.x + ((i * 37) as f32 % w);
+                    let y = origin.y + (((i * 53) as f32 + t * 55.0) % h);
+                    painter.line_segment(
+                        [Pos2::new(x, y), Pos2::new(x, (y - 16.0).max(rect.top()))],
+                        Stroke::new(1.0, fg.gamma_multiply(0.35)),
+                    );
+                    painter.circle_filled(Pos2::new(x, y), 2.0, if i % 5 == 0 { accent } else { fg });
+                }
+            }
+            "orrery" => {
+                let c = rect.center();
+                painter.circle_filled(c, 3.5, accent);
+                let max_r = h.min(w) * 0.4;
+                for i in 1..=4 {
+                    let r = max_r * (i as f32 / 4.0);
+                    painter.circle_stroke(c, r, Stroke::new(1.0, muted));
+                    let a = t * (0.9 / i as f32) + i as f32 * 1.3;
+                    let p = Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r);
+                    painter.circle_filled(p, 2.6, if i == 4 { accent } else { fg });
+                }
+            }
+            _ => {
+                let cols = 10;
+                let rows = 5;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let cx = origin.x + (c as f32 + 0.5) * (w / cols as f32);
+                        let cy = origin.y + (r as f32 + 0.5) * (h / rows as f32);
+                        let a = ((c as f32 * 0.6 + t).sin() * (r as f32 * 0.7 - t * 0.6).cos()) * 3.14;
+                        let dx = a.cos() * 6.0;
+                        let dy = a.sin() * 6.0;
+                        let col = if a.sin().abs() > 0.85 { accent } else { fg.gamma_multiply(0.6) };
+                        painter.line_segment(
+                            [Pos2::new(cx - dx, cy - dy), Pos2::new(cx + dx, cy + dy)],
+                            Stroke::new(1.2, col),
+                        );
+                    }
                 }
             }
         }
     }
 
-    event_loop.run(move |event, event_loop_target, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
-        match event {
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::CloseRequested,
-                ..
-            } if window_id == studio_window.id() => {
-                if state.settings.minimize_to_tray && !hosts.is_empty() {
-                    studio_window.set_visible(false);
-                } else {
-                    hosts.clear();
-                    win32::refresh_desktop_wallpaper();
-                    *control_flow = ControlFlow::Exit;
-                }
-            }
-
-            Event::UserEvent(UserEvent::TrayRestore) => {
-                studio_window.set_visible(true);
-                studio_window.set_minimized(false);
-                studio_window.set_focus();
-            }
-
-            Event::UserEvent(UserEvent::TrayMenu(id)) => match id.as_str() {
-                "show" => {
-                    studio_window.set_visible(true);
-                    studio_window.set_minimized(false);
-                    studio_window.set_focus();
-                }
-                "pause" => {
-                    global_paused = !global_paused;
-                    let effective = global_paused || auto_paused;
-                    for host in hosts.values() {
-                        host.set_paused(effective);
-                    }
-                    push_ui_sync(
-                        &studio_webview,
-                        &state,
-                        &monitors,
-                        virtual_bounds,
-                        global_paused,
-                        auto_paused,
+    fn render_title_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("custom_title_bar")
+            .exact_height(46.0)
+            .frame(
+                Frame::new()
+                    .fill(tokens::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand + draggable region
+                    ui.label(
+                        RichText::new("OWPE")
+                            .size(15.0)
+                            .strong()
+                            .color(tokens::INK_PRIMARY),
                     );
-                }
-                "stop" => {
-                    hosts.clear();
-                    state.assignments.clear();
-                    let _ = state.save();
-                    win32::refresh_desktop_wallpaper();
-                    push_ui_sync(
-                        &studio_webview,
-                        &state,
-                        &monitors,
-                        virtual_bounds,
-                        global_paused,
-                        auto_paused,
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Open Wallpaper Engine")
+                            .size(12.0)
+                            .color(tokens::INK_MUTED),
                     );
-                }
-                "quit" => {
-                    hosts.clear();
-                    win32::refresh_desktop_wallpaper();
-                    *control_flow = ControlFlow::Exit;
-                }
-                _ => {}
-            },
 
-            Event::UserEvent(UserEvent::CheckFullscreen) => {
-                if !hosts.is_empty() && state.settings.auto_pause_fullscreen {
-                    let fs_active = win32::is_fullscreen_app_active(Some(studio_hwnd));
-                    if fs_active != auto_paused {
-                        auto_paused = fs_active;
-                        let effective = global_paused || auto_paused;
-                        for host in hosts.values() {
-                            host.set_paused(effective);
-                        }
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
+                    // Flexible drag spacer
+                    let avail = (ui.available_width() - 420.0).max(20.0);
+                    let (drag_rect, drag_resp) =
+                        ui.allocate_exact_size(Vec2::new(avail, 44.0), Sense::click_and_drag());
+                    if drag_resp.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                    }
+                    let _ = drag_rect;
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Window control buttons (Close, Maximize, Minimize)
+                        let close_btn = ui.add_sized(
+                            Vec2::new(44.0, 44.0),
+                            egui::Button::new(RichText::new("✕").size(12.0))
+                                .frame(false),
                         );
-                    }
-                } else if auto_paused {
-                    auto_paused = false;
-                    for host in hosts.values() {
-                        host.set_paused(global_paused);
-                    }
-                }
-            }
-
-            Event::UserEvent(UserEvent::Ipc(raw)) => {
-                let cmd: IpcCommand = match serde_json::from_str(&raw) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        push_ui_error(&studio_webview, &format!("Invalid IPC command: {e}"));
-                        return;
-                    }
-                };
-
-                match cmd {
-                    IpcCommand::Init => {
-                        monitors = win32::enumerate_monitors();
-                        virtual_bounds = win32::get_virtual_desktop_bounds();
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
-                    }
-
-                    IpcCommand::ApplyWallpaper {
-                        target,
-                        wallpaper_id,
-                        params,
-                    } => {
-                        monitors = win32::enumerate_monitors();
-                        virtual_bounds = win32::get_virtual_desktop_bounds();
-
-                        let Some(item) = state.library.iter().find(|w| w.id == wallpaper_id).cloned()
-                        else {
-                            push_ui_error(&studio_webview, "Selected wallpaper was not found.");
-                            return;
-                        };
-
-                        // If switching between span and per-monitor, clear conflicting hosts
-                        if target == "span" {
-                            hosts.retain(|k, _| k == "span");
-                            state.assignments.retain(|k, _| k == "span");
-                        } else {
-                            hosts.remove("span");
-                            state.assignments.remove("span");
+                        if close_btn.hovered() {
+                            ui.painter().rect_filled(close_btn.rect, 0.0, tokens::ACCENT);
+                            ui.painter().text(
+                                close_btn.rect.center(),
+                                Align2::CENTER_CENTER,
+                                "✕",
+                                FontId::proportional(12.0),
+                                tokens::ACCENT_INK,
+                            );
                         }
-
-                        let effective_paused = global_paused || auto_paused;
-
-                        if let Some(existing) = hosts.get(&target) {
-                            existing.push_state(&item, &params, effective_paused, state.settings.target_fps);
-                        } else if let Some((x, y, w, h)) =
-                            resolve_target_rect(&target, &monitors, virtual_bounds)
-                        {
-                            match create_wallpaper_host(
-                                event_loop_target,
-                                &mut web_context,
-                                x,
-                                y,
-                                w,
-                                h,
-                                &item,
-                                &params,
-                                effective_paused,
-                                state.settings.target_fps,
-                            ) {
-                                Ok(host) => {
-                                    hosts.insert(target.clone(), host);
-                                }
-                                Err(err) => {
-                                    push_ui_error(&studio_webview, &err);
-                                    return;
-                                }
+                        if close_btn.clicked() {
+                            if self.state.settings.minimize_to_tray && self.engine.active_count() > 0 {
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            } else {
+                                self.engine.stop_all();
+                                self.allow_close.store(true, Ordering::SeqCst);
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                         }
 
-                        state.assignments.insert(
-                            target,
-                            MonitorAssignment {
-                                wallpaper_id: item.id.clone(),
-                                paused: false,
-                                params: params.clone(),
-                            },
+                        let max_btn = ui.add_sized(
+                            Vec2::new(42.0, 44.0),
+                            egui::Button::new(RichText::new("☐").size(12.0)).frame(false),
                         );
-                        if let Some(lib_item) =
-                            state.library.iter_mut().find(|w| w.id == item.id)
-                        {
-                            lib_item.params = params;
+                        if max_btn.clicked() {
+                            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
                         }
-                        let _ = state.save();
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
+
+                        let min_btn = ui.add_sized(
+                            Vec2::new(42.0, 44.0),
+                            egui::Button::new(RichText::new("—").size(12.0)).frame(false),
                         );
-                    }
-
-                    IpcCommand::UpdateParams {
-                        wallpaper_id,
-                        target,
-                        params,
-                    } => {
-                        if let Some(lib_item) =
-                            state.library.iter_mut().find(|w| w.id == wallpaper_id)
-                        {
-                            lib_item.params = params.clone();
+                        if min_btn.clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
-                        if let Some(assign) = state.assignments.get_mut(&target) {
-                            if assign.wallpaper_id == wallpaper_id {
-                                assign.params = params.clone();
-                                if let (Some(host), Some(item)) = (
-                                    hosts.get(&target),
-                                    state.library.iter().find(|w| w.id == wallpaper_id),
-                                ) {
-                                    host.push_state(
-                                        item,
-                                        &params,
-                                        global_paused || auto_paused,
-                                        state.settings.target_fps,
-                                    );
-                                }
-                            }
-                        }
-                        let _ = state.save();
-                    }
 
-                    IpcCommand::ImportFile => {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Import Wallpaper Media")
-                            .add_filter(
-                                "Wallpapers (Video, Image, HTML)",
-                                &[
-                                    "mp4", "webm", "mov", "mkv", "m4v", "png", "jpg", "jpeg",
-                                    "webp", "gif", "html", "htm",
-                                ],
-                            )
-                            .pick_file();
+                        ui.separator();
 
-                        if let Some(path) = picked {
-                            match state.import_local_file(&path) {
-                                Ok(_) => push_ui_sync(
-                                    &studio_webview,
-                                    &state,
-                                    &monitors,
-                                    virtual_bounds,
-                                    global_paused,
-                                    auto_paused,
+                        let active = self.engine.active_count() > 0;
+                        if ui
+                            .add_enabled(
+                                active,
+                                egui::Button::new(
+                                    RichText::new("Stop Desktop")
+                                        .size(12.0)
+                                        .color(tokens::STATUS_ERROR),
                                 ),
-                                Err(err) => push_ui_error(&studio_webview, &err),
-                            }
+                            )
+                            .clicked()
+                        {
+                            self.engine.stop_all();
+                            self.state.assignments.clear();
+                            self.global_paused = false;
+                            self.auto_paused = false;
+                            let _ = self.state.save();
                         }
-                    }
 
-                    IpcCommand::ImportUrl { url, title } => {
-                        match state.import_web_url(&url, title) {
-                            Ok(_) => push_ui_sync(
-                                &studio_webview,
-                                &state,
-                                &monitors,
-                                virtual_bounds,
-                                global_paused,
-                                auto_paused,
-                            ),
-                            Err(err) => push_ui_error(&studio_webview, &err),
+                        let pause_lbl = if self.global_paused {
+                            "Resume All"
+                        } else {
+                            "Pause All"
+                        };
+                        if ui
+                            .add_enabled(active, egui::Button::new(RichText::new(pause_lbl).size(12.0)))
+                            .clicked()
+                        {
+                            self.global_paused = !self.global_paused;
+                            self.engine
+                                .set_all_paused(self.global_paused || self.auto_paused);
                         }
-                    }
 
-                    IpcCommand::RemoveWallpaper { wallpaper_id } => {
-                        state
-                            .library
-                            .retain(|w| w.builtin || w.id != wallpaper_id);
-                        let keys_to_stop: Vec<String> = state
-                            .assignments
-                            .iter()
-                            .filter(|(_, a)| a.wallpaper_id == wallpaper_id)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for k in keys_to_stop {
-                            state.assignments.remove(&k);
-                            hosts.remove(&k);
-                        }
-                        if hosts.is_empty() {
-                            win32::refresh_desktop_wallpaper();
-                        }
-                        let _ = state.save();
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
-                    }
-
-                    IpcCommand::StopAll => {
-                        hosts.clear();
-                        state.assignments.clear();
-                        global_paused = false;
-                        auto_paused = false;
-                        let _ = state.save();
-                        win32::refresh_desktop_wallpaper();
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
-                    }
-
-                    IpcCommand::TogglePauseAll => {
-                        global_paused = !global_paused;
-                        let effective = global_paused || auto_paused;
-                        for host in hosts.values() {
-                            host.set_paused(effective);
-                        }
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
-                    }
-
-                    IpcCommand::UpdateSettings {
-                        auto_pause_fullscreen,
-                        minimize_to_tray,
-                        target_fps,
-                        span_all_monitors,
-                    } => {
-                        if let Some(v) = auto_pause_fullscreen {
-                            state.settings.auto_pause_fullscreen = v;
-                            if !v && auto_paused {
-                                auto_paused = false;
-                                for host in hosts.values() {
-                                    host.set_paused(global_paused);
+                        if ui
+                            .add(egui::Button::new(RichText::new("Import File").size(12.0)))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Import Wallpaper Media")
+                                .add_filter(
+                                    "Wallpapers (Video, Image)",
+                                    &[
+                                        "mp4", "webm", "mov", "mkv", "m4v", "png", "jpg", "jpeg",
+                                        "webp", "gif", "bmp",
+                                    ],
+                                )
+                                .pick_file()
+                            {
+                                match self.state.import_local_file(&path) {
+                                    Ok(item) => {
+                                        self.selected_wallpaper_id = item.id;
+                                        self.error_banner = None;
+                                    }
+                                    Err(e) => self.error_banner = Some(e),
                                 }
                             }
                         }
-                        if let Some(v) = minimize_to_tray {
-                            state.settings.minimize_to_tray = v;
+                    });
+                });
+            });
+    }
+
+    fn render_inspector(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("inspector_rail")
+            .exact_width(320.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(tokens::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let wp_opt = self.selected_wallpaper().cloned();
+                    if let Some(wp) = wp_opt {
+                        ui.label(
+                            RichText::new(&wp.title)
+                                .size(20.0)
+                                .strong()
+                                .color(tokens::INK_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(&wp.subtitle)
+                                .size(12.0)
+                                .monospace()
+                                .color(tokens::INK_MUTED),
+                        );
+                        ui.add_space(12.0);
+
+                        ui.horizontal(|ui| {
+                            let apply_label = if self.state.settings.span_all_monitors {
+                                "Apply Across All Displays".to_string()
+                            } else {
+                                let idx = self
+                                    .monitors
+                                    .iter()
+                                    .find(|m| m.id == self.selected_monitor_id)
+                                    .map(|m| m.index)
+                                    .unwrap_or(1);
+                                format!("Apply to Display {idx}")
+                            };
+
+                            let btn = egui::Button::new(
+                                RichText::new(apply_label)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(tokens::ACCENT_INK),
+                            )
+                            .fill(tokens::ACCENT)
+                            .stroke(Stroke::new(1.0, tokens::ACCENT));
+
+                            if ui
+                                .add_sized(
+                                    Vec2::new(
+                                        if wp.builtin {
+                                            ui.available_width()
+                                        } else {
+                                            ui.available_width() - 74.0
+                                        },
+                                        34.0,
+                                    ),
+                                    btn,
+                                )
+                                .clicked()
+                            {
+                                self.apply_selected();
+                            }
+
+                            if !wp.builtin
+                                && ui
+                                    .add_sized(
+                                        Vec2::new(66.0, 34.0),
+                                        egui::Button::new(
+                                            RichText::new("Remove")
+                                                .size(12.0)
+                                                .color(tokens::STATUS_ERROR),
+                                        ),
+                                    )
+                                    .clicked()
+                            {
+                                let rm_id = wp.id.clone();
+                                self.state.library.retain(|w| w.builtin || w.id != rm_id);
+                                let keys: Vec<String> = self
+                                    .state
+                                    .assignments
+                                    .iter()
+                                    .filter(|(_, a)| a.wallpaper_id == rm_id)
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                for k in keys {
+                                    self.state.assignments.remove(&k);
+                                    self.engine.stop_target(&k);
+                                }
+                                self.selected_wallpaper_id = self
+                                    .state
+                                    .library
+                                    .first()
+                                    .map(|w| w.id.clone())
+                                    .unwrap_or_default();
+                                let _ = self.state.save();
+                            }
+                        });
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        ui.label(
+                            RichText::new("PARAMETERS")
+                                .size(11.0)
+                                .strong()
+                                .color(tokens::INK_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+
+                        let mut params = wp.params.clone();
+                        let mut changed = false;
+
+                        if wp.kind == WallpaperKind::Shader {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Motion Speed").size(12.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.2}x", params.speed))
+                                            .size(12.0)
+                                            .monospace(),
+                                    );
+                                });
+                            });
+                            if ui
+                                .add(egui::Slider::new(&mut params.speed, 0.1..=2.5).show_value(false))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Field Density").size(12.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}%", (params.density * 100.0).round() as i32))
+                                            .size(12.0)
+                                            .monospace(),
+                                    );
+                                });
+                            });
+                            if ui
+                                .add(egui::Slider::new(&mut params.density, 0.1..=1.0).show_value(false))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Surface Palette").size(12.0));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for name in ["charcoal", "paper", "slate", "amber", "moss"] {
+                                    let (bg, _, _, acc) = palette_colors(name);
+                                    let selected = params.palette == name;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(48.0, 26.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(rect, 2.0, bg);
+                                    let dot = Rect::from_min_max(
+                                        Pos2::new(rect.right() - 12.0, rect.top() + 4.0),
+                                        Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
+                                    );
+                                    ui.painter().rect_filled(dot, 1.0, acc);
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        2.0,
+                                        Stroke::new(
+                                            if selected { 2.0 } else { 1.0 },
+                                            if selected {
+                                                tokens::ACCENT
+                                            } else {
+                                                tokens::BORDER_STRONG
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    if resp.clicked() {
+                                        params.palette = name.to_string();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.label(RichText::new("Scaling Fit").size(12.0));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for (mode, lbl) in [
+                                    (FitMode::Cover, "Cover"),
+                                    (FitMode::Contain, "Contain"),
+                                    (FitMode::Fill, "Stretch"),
+                                ] {
+                                    let sel = params.fit == mode;
+                                    if ui.selectable_label(sel, lbl).clicked() {
+                                        params.fit = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
                         }
-                        if let Some(fps) = target_fps {
-                            state.settings.target_fps = fps.clamp(15, 120);
-                            for (target, assign) in &state.assignments {
-                                if let (Some(host), Some(item)) = (
-                                    hosts.get(target),
-                                    state.library.iter().find(|w| w.id == assign.wallpaper_id),
-                                ) {
-                                    host.push_state(
-                                        item,
-                                        &assign.params,
-                                        global_paused || auto_paused,
-                                        state.settings.target_fps,
+
+                        if changed {
+                            self.push_live_params(&wp.id, params);
+                        }
+                    }
+
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ENGINE")
+                                .size(11.0)
+                                .strong()
+                                .color(tokens::INK_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("siftx12 · DX12")
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(tokens::INK_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Frame Rate Cap").size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for fps in [60u32, 30, 24] {
+                                let sel = self.state.settings.target_fps == fps;
+                                if ui
+                                    .selectable_label(sel, RichText::new(format!("{fps}")).monospace())
+                                    .clicked()
+                                {
+                                    self.state.settings.target_fps = fps;
+                                    for (target, assign) in &self.state.assignments {
+                                        if let Some(item) = self
+                                            .state
+                                            .library
+                                            .iter()
+                                            .find(|w| w.id == assign.wallpaper_id)
+                                            .cloned()
+                                        {
+                                            self.engine.update_params(
+                                                target,
+                                                item,
+                                                assign.params.clone(),
+                                                fps,
+                                            );
+                                        }
+                                    }
+                                    let _ = self.state.save();
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut self.state.settings.auto_pause_fullscreen,
+                            "Auto-pause on fullscreen",
+                        )
+                        .changed()
+                    {
+                        if !self.state.settings.auto_pause_fullscreen && self.auto_paused {
+                            self.auto_paused = false;
+                            self.engine.set_all_paused(self.global_paused);
+                        }
+                        let _ = self.state.save();
+                    }
+
+                    if ui
+                        .checkbox(
+                            &mut self.state.settings.span_all_monitors,
+                            "Span across all displays",
+                        )
+                        .changed()
+                    {
+                        let _ = self.state.save();
+                    }
+
+                    if ui
+                        .checkbox(
+                            &mut self.state.settings.minimize_to_tray,
+                            "Minimize to system tray",
+                        )
+                        .changed()
+                    {
+                        let _ = self.state.save();
+                    }
+
+                    if ui
+                        .checkbox(&mut self.autostart, "Start with Windows")
+                        .changed()
+                    {
+                        if let Err(e) = win32::set_autostart_enabled(self.autostart) {
+                            self.error_banner = Some(e);
+                            self.autostart = win32::is_autostart_enabled();
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_main_stage(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(tokens::BG_CANVAS).inner_margin(Margin::same(22)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Error banner
+                    if let Some(err) = self.error_banner.clone() {
+                        Frame::new()
+                            .fill(tokens::STATUS_ERROR_BG)
+                            .stroke(Stroke::new(1.0, tokens::STATUS_ERROR))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(err).size(12.0).color(tokens::STATUS_ERROR));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("Dismiss").clicked() {
+                                            self.error_banner = None;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(12.0);
+                    }
+
+                    // Display Stage
+                    Frame::new()
+                        .fill(tokens::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("DISPLAY STAGE")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(tokens::INK_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let vb = self.virtual_bounds;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} display{} · {}×{}",
+                                            self.monitors.len(),
+                                            if self.monitors.len() == 1 { "" } else { "s" },
+                                            vb.width,
+                                            vb.height
+                                        ))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(tokens::INK_MUTED),
+                                    );
+                                });
+                            });
+                            ui.add_space(8.0);
+
+                            ui.columns(2, |cols| {
+                                // Left: proportional monitor diagram
+                                let (diag_rect, _) = cols[0].allocate_exact_size(
+                                    Vec2::new(cols[0].available_width(), 150.0),
+                                    Sense::hover(),
+                                );
+                                cols[0].painter().rect_filled(diag_rect, 2.0, tokens::BG_CANVAS);
+                                cols[0].painter().rect_stroke(
+                                    diag_rect,
+                                    2.0,
+                                    Stroke::new(1.0, tokens::BORDER_HAIRLINE),
+                                    StrokeKind::Inside,
+                                );
+
+                                let vb = self.virtual_bounds;
+                                let pad = 12.0;
+                                let scale = ((diag_rect.width() - pad * 2.0) / vb.width as f32)
+                                    .min((diag_rect.height() - pad * 2.0) / vb.height as f32);
+                                let ox = diag_rect.center().x - (vb.width as f32 * scale) * 0.5;
+                                let oy = diag_rect.center().y - (vb.height as f32 * scale) * 0.5;
+                                let span = self.state.settings.span_all_monitors;
+
+                                let mut clicked_mon = None;
+                                for m in &self.monitors {
+                                    let min_p = Pos2::new(
+                                        ox + (m.x - vb.x) as f32 * scale,
+                                        oy + (m.y - vb.y) as f32 * scale,
+                                    );
+                                    let size = Vec2::new(
+                                        (m.width as f32 * scale - 4.0).max(64.0),
+                                        (m.height as f32 * scale - 4.0).max(48.0),
+                                    );
+                                    let m_rect = Rect::from_min_size(min_p, size);
+                                    let resp = cols[0].interact(
+                                        m_rect,
+                                        egui::Id::new(&m.id),
+                                        Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        clicked_mon = Some(m.id.clone());
+                                    }
+
+                                    let selected = span || self.selected_monitor_id == m.id;
+                                    let assign_key = if span { "span" } else { m.id.as_str() };
+                                    let assigned_title = self
+                                        .state
+                                        .assignments
+                                        .get(assign_key)
+                                        .and_then(|a| {
+                                            self.state
+                                                .library
+                                                .iter()
+                                                .find(|w| w.id == a.wallpaper_id)
+                                        })
+                                        .map(|w| w.title.as_str());
+
+                                    cols[0].painter().rect_filled(m_rect, 2.0, tokens::BG_SURFACE);
+                                    cols[0].painter().rect_stroke(
+                                        m_rect,
+                                        2.0,
+                                        Stroke::new(
+                                            if selected { 2.0 } else { 1.0 },
+                                            if selected {
+                                                tokens::ACCENT
+                                            } else {
+                                                tokens::BORDER_STRONG
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+
+                                    cols[0].painter().text(
+                                        Pos2::new(m_rect.left() + 8.0, m_rect.top() + 8.0),
+                                        Align2::LEFT_TOP,
+                                        format!("{} · {}", m.index, m.name),
+                                        FontId::proportional(11.0),
+                                        tokens::INK_PRIMARY,
+                                    );
+                                    cols[0].painter().text(
+                                        Pos2::new(m_rect.left() + 8.0, m_rect.top() + 24.0),
+                                        Align2::LEFT_TOP,
+                                        format!("{}×{}", m.width, m.height),
+                                        FontId::monospace(10.5),
+                                        tokens::INK_MUTED,
+                                    );
+                                    cols[0].painter().text(
+                                        Pos2::new(m_rect.left() + 8.0, m_rect.bottom() - 8.0),
+                                        Align2::LEFT_BOTTOM,
+                                        assigned_title.unwrap_or("Windows Default"),
+                                        FontId::proportional(11.0),
+                                        if assigned_title.is_some() {
+                                            tokens::STATUS_ACTIVE
+                                        } else {
+                                            tokens::INK_MUTED
+                                        },
                                     );
                                 }
+                                if let Some(id) = clicked_mon {
+                                    self.selected_monitor_id = id;
+                                }
+
+                                // Right: live animated preview box
+                                let (prev_rect, _) = cols[1].allocate_exact_size(
+                                    Vec2::new(cols[1].available_width(), 150.0),
+                                    Sense::hover(),
+                                );
+                                if let Some(wp) = self.selected_wallpaper().cloned() {
+                                    self.draw_schematic_preview(
+                                        cols[1].painter(),
+                                        prev_rect,
+                                        &wp,
+                                        self.preview_time,
+                                    );
+                                    let cap = Rect::from_min_max(
+                                        Pos2::new(prev_rect.left(), prev_rect.bottom() - 26.0),
+                                        prev_rect.max,
+                                    );
+                                    cols[1]
+                                        .painter()
+                                        .rect_filled(cap, 0.0, Color32::from_black_alpha(200));
+                                    cols[1].painter().text(
+                                        Pos2::new(cap.left() + 10.0, cap.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &wp.title,
+                                        FontId::proportional(11.5),
+                                        tokens::BG_SURFACE,
+                                    );
+                                } else {
+                                    cols[1].painter().rect_filled(prev_rect, 2.0, tokens::BG_STAGE);
+                                }
+                                cols[1].painter().rect_stroke(
+                                    prev_rect,
+                                    2.0,
+                                    Stroke::new(1.0, tokens::BORDER_STRONG),
+                                    StrokeKind::Inside,
+                                );
+                            });
+                        });
+
+                    ui.add_space(20.0);
+
+                    // Catalog Header & Filters
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("WALLPAPER INDEX")
+                                .size(11.0)
+                                .strong()
+                                .color(tokens::INK_SECONDARY),
+                        );
+                        ui.add_space(12.0);
+                        for (fk, lbl) in [
+                            (FilterKind::All, "All"),
+                            (FilterKind::Shader, "DX12 Shader"),
+                            (FilterKind::Video, "Video"),
+                            (FilterKind::Image, "Image"),
+                        ] {
+                            if ui.selectable_label(self.filter == fk, lbl).clicked() {
+                                self.filter = fk;
                             }
                         }
-                        if let Some(v) = span_all_monitors {
-                            state.settings.span_all_monitors = v;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .hint_text("Filter by title or tag...")
+                                    .desired_width(180.0),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+
+                    let q = self.search_query.trim().to_lowercase();
+                    let filtered: Vec<WallpaperItem> = self
+                        .state
+                        .library
+                        .iter()
+                        .filter(|w| match self.filter {
+                            FilterKind::All => true,
+                            FilterKind::Shader => w.kind == WallpaperKind::Shader,
+                            FilterKind::Video => w.kind == WallpaperKind::Video,
+                            FilterKind::Image => w.kind == WallpaperKind::Image,
+                        })
+                        .filter(|w| {
+                            q.is_empty()
+                                || w.title.to_lowercase().contains(&q)
+                                || w.subtitle.to_lowercase().contains(&q)
+                                || w.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                        })
+                        .cloned()
+                        .collect();
+
+                    if filtered.is_empty() {
+                        Frame::new()
+                            .fill(tokens::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                            .inner_margin(Margin::same(28))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label("No wallpapers match the current filter.");
+                                    ui.add_space(8.0);
+                                    if ui.button("Reset Filter").clicked() {
+                                        self.filter = FilterKind::All;
+                                        self.search_query.clear();
+                                    }
+                                });
+                            });
+                    } else {
+                        let card_w = 220.0;
+                        let cols = ((ui.available_width() / (card_w + 10.0)).floor() as usize).max(1);
+                        let mut double_clicked = false;
+
+                        egui::Grid::new("catalog_grid")
+                            .num_columns(cols)
+                            .spacing(Vec2::new(10.0, 10.0))
+                            .show(ui, |ui| {
+                                for (idx, wp) in filtered.iter().enumerate() {
+                                    let is_selected = wp.id == self.selected_wallpaper_id;
+                                    let is_live = self
+                                        .state
+                                        .assignments
+                                        .values()
+                                        .any(|a| a.wallpaper_id == wp.id);
+
+                                    let (card_rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, 152.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        self.selected_wallpaper_id = wp.id.clone();
+                                    }
+                                    if resp.double_clicked() {
+                                        self.selected_wallpaper_id = wp.id.clone();
+                                        double_clicked = true;
+                                    }
+
+                                    let p = ui.painter();
+                                    p.rect_filled(card_rect, 2.0, tokens::BG_SURFACE);
+
+                                    let thumb_rect = Rect::from_min_size(
+                                        card_rect.min,
+                                        Vec2::new(card_w, 96.0),
+                                    );
+                                    self.draw_schematic_preview(p, thumb_rect, wp, 1.2);
+
+                                    if is_live {
+                                        let badge = Rect::from_min_size(
+                                            Pos2::new(thumb_rect.right() - 42.0, thumb_rect.top() + 6.0),
+                                            Vec2::new(36.0, 16.0),
+                                        );
+                                        p.rect_filled(badge, 2.0, tokens::STATUS_ACTIVE);
+                                        p.text(
+                                            badge.center(),
+                                            Align2::CENTER_CENTER,
+                                            "LIVE",
+                                            FontId::monospace(9.5),
+                                            tokens::ACCENT_INK,
+                                        );
+                                    }
+
+                                    p.text(
+                                        Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 10.0),
+                                        Align2::LEFT_TOP,
+                                        &wp.title,
+                                        FontId::proportional(13.0),
+                                        tokens::INK_PRIMARY,
+                                    );
+                                    p.text(
+                                        Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 30.0),
+                                        Align2::LEFT_TOP,
+                                        &wp.resolution,
+                                        FontId::monospace(10.5),
+                                        tokens::INK_MUTED,
+                                    );
+
+                                    p.rect_stroke(
+                                        card_rect,
+                                        2.0,
+                                        Stroke::new(
+                                            if is_selected { 2.0 } else { 1.0 },
+                                            if is_selected {
+                                                tokens::ACCENT
+                                            } else if resp.hovered() {
+                                                tokens::INK_PRIMARY
+                                            } else {
+                                                tokens::BORDER_HAIRLINE
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+
+                                    if (idx + 1) % cols == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+
+                        if double_clicked {
+                            self.apply_selected();
                         }
-                        let _ = state.save();
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
                     }
+                });
+            });
+    }
+}
 
-                    IpcCommand::SetAutostart { enabled } => {
-                        if let Err(err) = win32::set_autostart_enabled(enabled) {
-                            push_ui_error(&studio_webview, &err);
-                        }
-                        push_ui_sync(
-                            &studio_webview,
-                            &state,
-                            &monitors,
-                            virtual_bounds,
-                            global_paused,
-                            auto_paused,
-                        );
-                    }
+impl eframe::App for OwpeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept OS close to support minimize-to-tray
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close.load(Ordering::SeqCst)
+            && self.state.settings.minimize_to_tray
+            && self.engine.active_count() > 0
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
 
-                    IpcCommand::WindowDrag => {
-                        let _ = studio_window.drag_window();
-                    }
-
-                    IpcCommand::WindowMinimize => {
-                        studio_window.set_minimized(true);
-                    }
-
-                    IpcCommand::WindowToggleMaximize => {
-                        studio_window.set_maximized(!studio_window.is_maximized());
-                    }
-
-                    IpcCommand::WindowClose => {
-                        if state.settings.minimize_to_tray && !hosts.is_empty() {
-                            studio_window.set_visible(false);
-                        } else {
-                            hosts.clear();
-                            win32::refresh_desktop_wallpaper();
-                            *control_flow = ControlFlow::Exit;
-                        }
-                    }
+        // Process tray events
+        while let Ok(act) = self.tray_rx.try_recv() {
+            match act {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::TogglePause => {
+                    self.global_paused = !self.global_paused;
+                    self.engine
+                        .set_all_paused(self.global_paused || self.auto_paused);
+                }
+                TrayAction::StopAll => {
+                    self.engine.stop_all();
+                    self.state.assignments.clear();
+                    self.global_paused = false;
+                    self.auto_paused = false;
+                    let _ = self.state.save();
+                }
+                TrayAction::Quit => {
+                    self.engine.stop_all();
+                    self.allow_close.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
-
-            _ => {}
         }
-    });
+
+        // Periodic fullscreen auto-pause check (every 1.5s)
+        if self.last_fs_check.elapsed() >= Duration::from_millis(1500) {
+            self.last_fs_check = Instant::now();
+            if self.engine.active_count() > 0 && self.state.settings.auto_pause_fullscreen {
+                let fs = win32::is_fullscreen_app_active();
+                if fs != self.auto_paused {
+                    self.auto_paused = fs;
+                    self.engine
+                        .set_all_paused(self.global_paused || self.auto_paused);
+                }
+            }
+        }
+
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
+        self.last_frame = Instant::now();
+        self.preview_time += dt;
+
+        self.render_title_bar(ctx);
+        self.render_inspector(ctx);
+        self.render_main_stage(ctx);
+
+        // Smooth 30fps preview repaint while Studio window is open
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("OWPE — Open Wallpaper Engine")
+            .with_decorations(false)
+            .with_inner_size([1160.0, 740.0])
+            .with_min_inner_size([360.0, 520.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "OWPE",
+        options,
+        Box::new(move |cc| Ok(Box::new(OwpeApp::new(cc, start_minimized)))),
+    )
 }

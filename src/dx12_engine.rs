@@ -1,0 +1,541 @@
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use siftx12::{
+    Buffer, BufferDesc, ClearColor, CommandListType, CullMode, DescriptorHeapType, Device,
+    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, PixelFormat, PrimitiveTopology,
+    ResourceState, RootSignatureBuilder, ScissorRect, ShaderStage, ShaderVisibility, SwapChain,
+    SwapChainDesc, Viewport, compile_hlsl,
+};
+
+use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
+use crate::win32;
+
+const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+enum WorkerMsg {
+    Update {
+        item: WallpaperItem,
+        params: WallpaperParams,
+        fps: u32,
+    },
+    SetPaused(bool),
+    Stop,
+}
+
+struct WorkerHandle {
+    tx: Sender<WorkerMsg>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    fn stop(mut self) {
+        let _ = self.tx.send(WorkerMsg::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub struct Dx12Engine {
+    workers: HashMap<String, WorkerHandle>,
+}
+
+impl Dx12Engine {
+    pub fn new() -> Self {
+        Self {
+            workers: HashMap::new(),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn apply(
+        &mut self,
+        target: &str,
+        rect: (i32, i32, i32, i32),
+        item: WallpaperItem,
+        params: WallpaperParams,
+        paused: bool,
+        fps: u32,
+    ) -> Result<(), String> {
+        if target == "span" {
+            let to_remove: Vec<String> = self
+                .workers
+                .keys()
+                .filter(|k| k.as_str() != "span")
+                .cloned()
+                .collect();
+            for k in to_remove {
+                if let Some(w) = self.workers.remove(&k) {
+                    w.stop();
+                }
+            }
+        } else if let Some(w) = self.workers.remove("span") {
+            w.stop();
+        }
+
+        if let Some(existing) = self.workers.get(target) {
+            let _ = existing.tx.send(WorkerMsg::Update { item, params, fps });
+            let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
+            return Ok(());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let (x, y, width, height) = rect;
+
+        let join = thread::Builder::new()
+            .name(format!("owpe-dx12-{target}"))
+            .spawn(move || {
+                run_dx12_worker(x, y, width, height, item, params, paused, fps, rx, init_tx);
+            })
+            .map_err(|e| format!("Failed to spawn DX12 render thread: {e}"))?;
+
+        match init_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {
+                self.workers.insert(
+                    target.to_string(),
+                    WorkerHandle {
+                        tx,
+                        join: Some(join),
+                    },
+                );
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => Err("Timed out initializing siftx12 DirectX 12 wallpaper host.".into()),
+        }
+    }
+
+    pub fn update_params(
+        &self,
+        target: &str,
+        item: WallpaperItem,
+        params: WallpaperParams,
+        fps: u32,
+    ) {
+        if let Some(w) = self.workers.get(target) {
+            let _ = w.tx.send(WorkerMsg::Update { item, params, fps });
+        }
+    }
+
+    pub fn set_all_paused(&self, paused: bool) {
+        for w in self.workers.values() {
+            let _ = w.tx.send(WorkerMsg::SetPaused(paused));
+        }
+    }
+
+    pub fn stop_target(&mut self, target: &str) {
+        if let Some(w) = self.workers.remove(target) {
+            w.stop();
+        }
+        if self.workers.is_empty() {
+            win32::refresh_desktop_wallpaper();
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for (_, w) in self.workers.drain() {
+            w.stop();
+        }
+        win32::refresh_desktop_wallpaper();
+    }
+}
+
+impl Drop for Dx12Engine {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn shader_index(key: &str) -> u32 {
+    match key {
+        "sun-study" => 1,
+        "oscilloscope" => 2,
+        "rain-glass" => 3,
+        "orrery" => 4,
+        "kinetic-grid" => 5,
+        _ => 0,
+    }
+}
+
+struct VideoPipe {
+    child: Child,
+    width: u32,
+    height: u32,
+    frame_buf: Vec<u8>,
+}
+
+impl VideoPipe {
+    fn spawn(path: &str, max_w: u32, max_h: u32, fps: u32) -> Result<Self, String> {
+        // Keep video decode resolution crisp and memory-light (capped at 1280x720)
+        let w = max_w.min(1280) & !1;
+        let h = max_h.min(720) & !1;
+        let scale = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2");
+        let _ = scale;
+        let vf = format!("fps={},scale={w}:{h}", fps.clamp(15, 60));
+
+        let child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "quiet",
+                "-stream_loop",
+                "-1",
+                "-re",
+                "-i",
+                path,
+                "-vf",
+                &vf,
+                "-an",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to start ffmpeg for video playback: {e}"))?;
+
+        let frame_bytes = (w as usize) * (h as usize) * 4;
+        Ok(Self {
+            child,
+            width: w,
+            height: h,
+            frame_buf: vec![0u8; frame_bytes],
+        })
+    }
+
+    fn read_next_frame(&mut self) -> bool {
+        if let Some(stdout) = self.child.stdout.as_mut() {
+            stdout.read_exact(&mut self.frame_buf).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for VideoPipe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dx12_worker(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    mut item: WallpaperItem,
+    mut params: WallpaperParams,
+    mut paused: bool,
+    mut fps: u32,
+    rx: Receiver<WorkerMsg>,
+    init_tx: Sender<Result<(), String>>,
+) {
+    let w_u32 = width.max(1) as u32;
+    let h_u32 = height.max(1) as u32;
+
+    let hwnd = match win32::create_worker_host_window(x, y, width, height) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+
+    let init_result = (|| -> siftx12::Result<_> {
+        let factory = DxgiFactory::new(false)?;
+        let adapter = factory.best_hardware_or_warp_adapter()?;
+        let device = Device::new(&adapter, FeatureLevel::D3D12_0)?;
+        let queue = device.create_command_queue(CommandListType::Direct)?;
+        let allocator = device.create_command_allocator(CommandListType::Direct)?;
+        let cmd_list = device.create_command_list(CommandListType::Direct, &allocator)?;
+        let fence = device.create_fence(0)?;
+
+        let sc_desc = SwapChainDesc::new(w_u32, h_u32, 2)?;
+        // SAFETY: `hwnd` is a live Win32 window created on this thread and destroyed only after
+        // `swap_chain` is dropped at the end of `run_dx12_worker`.
+        let swap_chain = unsafe { SwapChain::new_for_hwnd(&factory, &queue, hwnd, &sc_desc)? };
+
+        let rtv_heap = device.create_descriptor_heap(DescriptorHeapType::Rtv, 2, false)?;
+        let back_buffers = [swap_chain.back_buffer(0)?, swap_chain.back_buffer(1)?];
+        device.create_render_target_view_raw(&back_buffers[0], rtv_heap.cpu_handle(0)?)?;
+        device.create_render_target_view_raw(&back_buffers[1], rtv_heap.cpu_handle(1)?)?;
+
+        let vs = compile_hlsl(HLSL_SOURCE, "vs_main", ShaderStage::Vertex, false)?;
+        let ps_shader = compile_hlsl(HLSL_SOURCE, "ps_shader", ShaderStage::Pixel, false)?;
+        let ps_media = compile_hlsl(HLSL_SOURCE, "ps_media", ShaderStage::Pixel, false)?;
+
+        let mut rs_builder = RootSignatureBuilder::new();
+        rs_builder.add_constants_32bit(0, 0, 12, ShaderVisibility::Pixel)?;
+        rs_builder.add_srv(0, 0, ShaderVisibility::Pixel)?;
+        let root_sig = rs_builder.build(&device)?;
+
+        let shader_pso_desc =
+            GraphicsPipelineDesc::new(&root_sig, &vs, &[PixelFormat::R8G8B8A8Unorm])?
+                .with_pixel_shader(&ps_shader)
+                .with_cull_mode(CullMode::None)
+                .with_topology_type(PrimitiveTopology::TriangleList);
+        let shader_pso = device.create_graphics_pipeline(&shader_pso_desc)?;
+
+        let media_pso_desc =
+            GraphicsPipelineDesc::new(&root_sig, &vs, &[PixelFormat::R8G8B8A8Unorm])?
+                .with_pixel_shader(&ps_media)
+                .with_cull_mode(CullMode::None)
+                .with_topology_type(PrimitiveTopology::TriangleList);
+        let media_pso = device.create_graphics_pipeline(&media_pso_desc)?;
+
+        // Dummy 64-byte upload buffer for shader mode so root SRV is always valid
+        let dummy_srv = device.create_buffer(&BufferDesc::new(64, HeapType::Upload)?)?;
+
+        Ok((
+            device,
+            queue,
+            allocator,
+            cmd_list,
+            fence,
+            swap_chain,
+            rtv_heap,
+            back_buffers,
+            root_sig,
+            shader_pso,
+            media_pso,
+            dummy_srv,
+        ))
+    })();
+
+    let (
+        device,
+        queue,
+        mut allocator,
+        mut cmd_list,
+        mut fence,
+        swap_chain,
+        rtv_heap,
+        back_buffers,
+        root_sig,
+        shader_pso,
+        media_pso,
+        dummy_srv,
+    ) = match init_result {
+        Ok(v) => {
+            let _ = init_tx.send(Ok(()));
+            v
+        }
+        Err(e) => {
+            win32::destroy_worker_host_window(hwnd);
+            let _ = init_tx.send(Err(format!("siftx12 DX12 init failed: {e}")));
+            return;
+        }
+    };
+
+    let mut media_buffer: Option<Buffer> = None;
+    let mut media_dims: (u32, u32) = (0, 0);
+    let mut video_pipe: Option<VideoPipe> = None;
+    let mut loaded_source = String::new();
+    let mut sim_time: f32 = 0.0;
+    let mut last_tick = Instant::now();
+    let mut needs_static_redraw = true;
+
+    let viewport = Viewport::new(0.0, 0.0, w_u32 as f32, h_u32 as f32, 0.0, 1.0).ok();
+    let scissor = ScissorRect::new(0, 0, w_u32 as i32, h_u32 as i32).ok();
+    let clear = ClearColor::new(0.086, 0.086, 0.078, 1.0).ok();
+
+    loop {
+        win32::pump_thread_messages();
+
+        // Drain incoming commands
+        let mut should_stop = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                WorkerMsg::Update {
+                    item: next_item,
+                    params: next_params,
+                    fps: next_fps,
+                } => {
+                    item = next_item;
+                    params = next_params;
+                    fps = next_fps.clamp(15, 60);
+                    needs_static_redraw = true;
+                }
+                WorkerMsg::SetPaused(p) => {
+                    paused = p;
+                    last_tick = Instant::now();
+                }
+                WorkerMsg::Stop => {
+                    should_stop = true;
+                }
+            }
+        }
+        if should_stop {
+            break;
+        }
+
+        // Load or switch media resource when source changes
+        if loaded_source != item.source {
+            loaded_source = item.source.clone();
+            video_pipe = None;
+            media_buffer = None;
+            media_dims = (0, 0);
+            needs_static_redraw = true;
+
+            match item.kind {
+                WallpaperKind::Image => {
+                    if let Ok(img) = image::open(&item.source) {
+                        let rgba = img.to_rgba8();
+                        let (iw, ih) = rgba.dimensions();
+                        let raw = rgba.into_raw();
+                        if let Ok(desc) = BufferDesc::new(raw.len() as u64, HeapType::Upload) {
+                            if let Ok(mut buf) = device.create_buffer(&desc) {
+                                if buf.write_bytes(0, &raw).is_ok() {
+                                    media_buffer = Some(buf);
+                                    media_dims = (iw, ih);
+                                }
+                            }
+                        }
+                    }
+                }
+                WallpaperKind::Video => {
+                    if let Ok(pipe) = VideoPipe::spawn(&item.source, w_u32, h_u32, fps) {
+                        let size = pipe.frame_buf.len() as u64;
+                        if let Ok(desc) = BufferDesc::new(size, HeapType::Upload) {
+                            if let Ok(buf) = device.create_buffer(&desc) {
+                                media_dims = (pipe.width, pipe.height);
+                                media_buffer = Some(buf);
+                                video_pipe = Some(pipe);
+                            }
+                        }
+                    }
+                }
+                WallpaperKind::Shader => {}
+            }
+        }
+
+        if paused && !needs_static_redraw {
+            thread::sleep(Duration::from_millis(80));
+            last_tick = Instant::now();
+            continue;
+        }
+
+        // Static image doesn't need 60fps redraws once presented
+        if item.kind == WallpaperKind::Image && !needs_static_redraw {
+            thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+
+        let frame_start = Instant::now();
+        let dt = last_tick.elapsed().as_secs_f32().min(0.05);
+        last_tick = frame_start;
+        if !paused {
+            sim_time += dt * params.speed.clamp(0.05, 3.0);
+        }
+
+        // Pull next video frame from FFmpeg if active
+        if item.kind == WallpaperKind::Video && !paused {
+            if let (Some(pipe), Some(buf)) = (video_pipe.as_mut(), media_buffer.as_mut()) {
+                if pipe.read_next_frame() {
+                    let _ = buf.write_bytes(0, &pipe.frame_buf);
+                }
+            }
+        }
+
+        let back_idx = swap_chain.current_back_buffer_index();
+        let back_res = &back_buffers[back_idx as usize];
+        let is_media = item.kind != WallpaperKind::Shader;
+
+        let constants: [u32; 12] = [
+            sim_time.to_bits(),
+            (w_u32 as f32).to_bits(),
+            (h_u32 as f32).to_bits(),
+            params.speed.to_bits(),
+            params.density.to_bits(),
+            params.palette_index(),
+            shader_index(&item.source),
+            media_dims.0,
+            media_dims.1,
+            params.fit.as_u32(),
+            0,
+            0,
+        ];
+
+        let render_ok = (|| -> siftx12::Result<()> {
+            allocator.reset()?;
+            let rtv = rtv_heap.cpu_handle(back_idx)?;
+            {
+                let mut rec = cmd_list.begin(&allocator)?;
+                rec.raw_resource_barrier(
+                    back_res,
+                    ResourceState::Present,
+                    ResourceState::RenderTarget,
+                )?;
+                rec.set_render_targets(&[rtv], None)?;
+                if let Some(c) = clear {
+                    rec.clear_render_target_view(rtv, c)?;
+                }
+                if let Some(vp) = viewport {
+                    rec.set_viewports(&[vp]);
+                }
+                if let Some(sc) = scissor {
+                    rec.set_scissor_rects(&[sc]);
+                }
+                rec.set_graphics_root_signature(&root_sig)?;
+                rec.set_pipeline_state(if is_media { &media_pso } else { &shader_pso });
+                rec.set_graphics_root_32bit_constants(0, &constants, 0)?;
+                let srv_buf = media_buffer.as_ref().unwrap_or(&dummy_srv);
+                rec.set_graphics_root_srv(1, srv_buf)?;
+                rec.set_primitive_topology(PrimitiveTopology::TriangleList);
+                rec.draw_instanced(3, 1, 0, 0)?;
+                rec.raw_resource_barrier(
+                    back_res,
+                    ResourceState::RenderTarget,
+                    ResourceState::Present,
+                )?;
+                rec.finish()?;
+            }
+            queue.execute(&[&cmd_list])?;
+            swap_chain.present(if fps >= 55 { 1 } else { 0 })?;
+            fence.flush_queue(&queue)?;
+            Ok(())
+        })();
+
+        if render_ok.is_err() {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        needs_static_redraw = false;
+
+        // Frame pacing
+        let target_frame = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(15, 60)));
+        let elapsed = frame_start.elapsed();
+        if elapsed < target_frame {
+            thread::sleep(target_frame - elapsed);
+        }
+    }
+
+    let _ = queue.wait_idle();
+    drop(video_pipe);
+    drop(media_buffer);
+    drop(back_buffers);
+    drop(swap_chain);
+    win32::destroy_worker_host_window(hwnd);
+}
