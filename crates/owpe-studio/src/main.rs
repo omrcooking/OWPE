@@ -14,8 +14,9 @@ use eframe::egui::{
 };
 
 use exporter::{
-    export_owpe_package, load_project, save_project, send_to_owpe, ClockOverlayConfig,
-    ExportSceneStyle, StudioProject,
+    export_owpe_2d_package, export_owpe_package, load_project, save_project, send_to_owpe,
+    send_to_owpe_2d, Backdrop2DKind, ClockOverlayConfig, ExportSceneStyle, Studio2DConfig,
+    StudioMode, StudioProject,
 };
 use mesh::{
     build_primitive, default_object_color, load_gltf_file, load_obj_file, mat4_mul, mat4_translate,
@@ -63,6 +64,11 @@ const FONT_PRESETS: [(&str, &str); 7] = [
 ];
 
 struct StudioApp {
+    mode: StudioMode,
+    canvas_2d: Studio2DConfig,
+    image_2d_tex: Option<egui::TextureHandle>,
+    image_2d_loaded: String,
+
     title: String,
     author: String,
     objects: Vec<SceneObject>,
@@ -124,6 +130,10 @@ impl StudioApp {
         };
 
         Self {
+            mode: StudioMode::Scene3D,
+            canvas_2d: Studio2DConfig::default(),
+            image_2d_tex: None,
+            image_2d_loaded: String::new(),
             title: "Sculpture Study 01".to_string(),
             author: "OWPE Studio".to_string(),
             objects: vec![initial_obj],
@@ -289,16 +299,43 @@ impl StudioApp {
         }
     }
 
+    fn import_2d_image(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import 2D Background Image")
+            .add_filter("Images (PNG, JPG, WEBP, GIF, BMP)", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.canvas_2d.image_path = path.to_string_lossy().to_string();
+        self.canvas_2d.kind = Backdrop2DKind::Image;
+        self.image_2d_loaded.clear();
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("image");
+        self.status_msg = Some((format!("Loaded 2D image '{fname}'."), false));
+    }
+
     fn send_to_desktop(&mut self) {
-        let style = self.current_export_style();
         let font_src = self.active_font_path();
-        match send_to_owpe(
-            &self.title,
-            &self.author,
-            &self.objects,
-            &style,
-            font_src.as_deref(),
-        ) {
+        let res = match self.mode {
+            StudioMode::Scene3D => {
+                let style = self.current_export_style();
+                send_to_owpe(
+                    &self.title,
+                    &self.author,
+                    &self.objects,
+                    &style,
+                    font_src.as_deref(),
+                )
+            }
+            StudioMode::Canvas2D => send_to_owpe_2d(
+                &self.title,
+                &self.author,
+                &self.canvas_2d,
+                &self.clock,
+                font_src.as_deref(),
+            ),
+        };
+        match res {
             Ok(msg) => self.status_msg = Some((msg, false)),
             Err(e) => self.status_msg = Some((e, true)),
         }
@@ -344,16 +381,29 @@ impl StudioApp {
             return;
         };
 
-        let style = self.current_export_style();
         let font_src = self.active_font_path();
-        match export_owpe_package(
-            &self.title,
-            &self.author,
-            &self.objects,
-            &style,
-            font_src.as_deref(),
-            &path,
-        ) {
+        let res = match self.mode {
+            StudioMode::Scene3D => {
+                let style = self.current_export_style();
+                export_owpe_package(
+                    &self.title,
+                    &self.author,
+                    &self.objects,
+                    &style,
+                    font_src.as_deref(),
+                    &path,
+                )
+            }
+            StudioMode::Canvas2D => export_owpe_2d_package(
+                &self.title,
+                &self.author,
+                &self.canvas_2d,
+                &self.clock,
+                font_src.as_deref(),
+                &path,
+            ),
+        };
+        match res {
             Ok(note) => {
                 self.status_msg = Some((format!("Exported {} — {note}", path.display()), false));
             }
@@ -407,6 +457,8 @@ impl StudioApp {
             turntable: self.turntable,
             clock: self.clock.clone(),
             custom_font_path: self.custom_font_path.clone(),
+            mode: self.mode,
+            canvas_2d: self.canvas_2d.clone(),
             objects: self.objects.clone(),
         };
         match save_project(&proj, &path) {
@@ -439,6 +491,9 @@ impl StudioApp {
                 self.turntable = proj.turntable;
                 self.clock = proj.clock;
                 self.custom_font_path = proj.custom_font_path;
+                self.mode = proj.mode;
+                self.canvas_2d = proj.canvas_2d;
+                self.image_2d_loaded.clear();
                 self.font_dirty = true;
                 self.next_id = proj.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
                 self.selected_id = proj.objects.first().map(|o| o.id);
@@ -493,16 +548,40 @@ impl StudioApp {
                             .strong()
                             .color(tokens::INK_PRIMARY),
                     );
-                    ui.label(
-                        RichText::new("3D SCENE BENCH")
-                            .family(FontFamily::Monospace)
-                            .size(10.0)
-                            .color(tokens::INK_MUTED),
-                    );
+                    ui.add_space(8.0);
+                    for (m, lbl) in [
+                        (StudioMode::Scene3D, "3D Scene"),
+                        (StudioMode::Canvas2D, "2D Canvas"),
+                    ] {
+                        let active = self.mode == m;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(lbl).size(11.0).color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    tokens::INK_PRIMARY
+                                }))
+                                .fill(if active {
+                                    tokens::INK_PRIMARY
+                                } else {
+                                    tokens::BG_CANVAS
+                                })
+                                .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(2)),
+                            )
+                            .clicked()
+                        {
+                            self.mode = m;
+                        }
+                    }
 
-                    ui.add_space(18.0);
-                    if subtle_button(ui, "Import 3D").clicked() {
-                        self.import_model();
+                    ui.add_space(12.0);
+                    if self.mode == StudioMode::Scene3D {
+                        if subtle_button(ui, "Import 3D").clicked() {
+                            self.import_model();
+                        }
+                    } else if subtle_button(ui, "Import Image").clicked() {
+                        self.import_2d_image();
                     }
                     if subtle_button(ui, "Open").clicked() {
                         self.open_scene();
@@ -545,6 +624,80 @@ impl StudioApp {
                     .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE)),
             )
             .show(ctx, |ui| {
+                if self.mode == StudioMode::Canvas2D {
+                    section_header(ui, "2D SHADER PRESETS");
+                    ui.add_space(8.0);
+                    for kind in Backdrop2DKind::SHADERS {
+                        let active = self.canvas_2d.kind == kind;
+                        if ui
+                            .add_sized(
+                                Vec2::new(ui.available_width(), 32.0),
+                                egui::Button::new(
+                                    RichText::new(kind.label()).size(12.0).color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        tokens::INK_PRIMARY
+                                    }),
+                                )
+                                .fill(if active {
+                                    tokens::INK_PRIMARY
+                                } else {
+                                    tokens::BG_SURFACE
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if active {
+                                        tokens::ACCENT
+                                    } else {
+                                        tokens::BORDER_HAIRLINE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(2)),
+                            )
+                            .clicked()
+                        {
+                            self.canvas_2d.kind = kind;
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(14.0);
+                    section_header(ui, "CUSTOM 2D IMAGE");
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 32.0),
+                            egui::Button::new(
+                                RichText::new("Load Image (.png / .jpg)")
+                                    .size(11.5)
+                                    .color(tokens::INK_PRIMARY),
+                            )
+                            .fill(tokens::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(2)),
+                        )
+                        .clicked()
+                    {
+                        self.import_2d_image();
+                    }
+                    if self.canvas_2d.kind == Backdrop2DKind::Image
+                        && !self.canvas_2d.image_path.is_empty()
+                    {
+                        ui.add_space(6.0);
+                        let fname = std::path::Path::new(&self.canvas_2d.image_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image");
+                        ui.label(
+                            RichText::new(fname)
+                                .family(FontFamily::Monospace)
+                                .size(10.5)
+                                .color(tokens::ACCENT),
+                        );
+                    }
+                    return;
+                }
+
                 section_header(ui, "ADD 3D PRIMITIVE");
                 ui.add_space(6.0);
 
@@ -738,7 +891,36 @@ impl StudioApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    section_header(ui, "OBJECT TRANSFORM");
+                    if self.mode == StudioMode::Canvas2D {
+                        section_header(ui, "2D CANVAS");
+                        ui.add_space(8.0);
+                        if self.canvas_2d.kind == Backdrop2DKind::Image {
+                            ui.label(
+                                RichText::new(if self.canvas_2d.image_path.is_empty() {
+                                    "No image selected yet."
+                                } else {
+                                    &self.canvas_2d.image_path
+                                })
+                                .size(11.0)
+                                .color(tokens::INK_SECONDARY),
+                            );
+                        } else {
+                            color_picker_row(ui, "Background", &mut self.canvas_2d.bg_color);
+                            ui.add_space(6.0);
+                            color_picker_row(ui, "Line / Ring", &mut self.canvas_2d.fg_color);
+                            ui.add_space(6.0);
+                            color_picker_row(ui, "Accent", &mut self.canvas_2d.accent_color);
+                            ui.add_space(10.0);
+                            braun_slider(ui, "Speed", &mut self.canvas_2d.speed, 0.0..=3.0);
+                            ui.add_space(6.0);
+                            braun_slider(ui, "Density", &mut self.canvas_2d.density, 0.1..=1.0);
+                        }
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                    } else {
+                        section_header(ui, "OBJECT TRANSFORM");
                     ui.add_space(8.0);
 
                     if let Some(sel_id) = self.selected_id {
@@ -838,6 +1020,7 @@ impl StudioApp {
                     ui.add_space(16.0);
                     ui.separator();
                     ui.add_space(12.0);
+                    }
 
                     section_header(ui, "DATE & CLOCK");
                     ui.add_space(8.0);
@@ -959,7 +1142,13 @@ impl StudioApp {
                     );
 
                     ui.add_space(12.0);
-                    let can_export = self.total_triangles() > 0;
+                    let can_export = match self.mode {
+                        StudioMode::Scene3D => self.total_triangles() > 0,
+                        StudioMode::Canvas2D => {
+                            self.canvas_2d.kind != Backdrop2DKind::Image
+                                || !self.canvas_2d.image_path.is_empty()
+                        }
+                    };
                     ui.add_enabled_ui(can_export, |ui| {
                         if ui
                             .add_sized(
@@ -978,22 +1167,24 @@ impl StudioApp {
                         {
                             self.export_owpe();
                         }
-                        ui.add_space(6.0);
-                        if ui
-                            .add_sized(
-                                Vec2::new(ui.available_width(), 30.0),
-                                egui::Button::new(
-                                    RichText::new("Export Combined .OBJ")
-                                        .size(11.5)
-                                        .color(tokens::INK_PRIMARY),
+                        if self.mode == StudioMode::Scene3D {
+                            ui.add_space(6.0);
+                            if ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), 30.0),
+                                    egui::Button::new(
+                                        RichText::new("Export Combined .OBJ")
+                                            .size(11.5)
+                                            .color(tokens::INK_PRIMARY),
+                                    )
+                                    .fill(tokens::BG_CANVAS)
+                                    .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                                    .corner_radius(CornerRadius::same(2)),
                                 )
-                                .fill(tokens::BG_CANVAS)
-                                .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
-                                .corner_radius(CornerRadius::same(2)),
-                            )
-                            .clicked()
-                        {
-                            self.export_obj();
+                                .clicked()
+                            {
+                                self.export_obj();
+                            }
                         }
                     });
                 });
@@ -1015,103 +1206,118 @@ impl StudioApp {
                     .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let bar_title = if self.mode == StudioMode::Canvas2D {
+                                "2D CANVAS · LIVE PREVIEW"
+                            } else {
+                                "VIEWPORT · ORBIT DRAG · SCROLL ZOOM"
+                            };
                             ui.label(
-                                RichText::new("VIEWPORT · ORBIT DRAG · SCROLL ZOOM")
+                                RichText::new(bar_title)
                                     .family(FontFamily::Monospace)
                                     .size(10.0)
                                     .color(tokens::INK_MUTED),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if subtle_button(ui, "Reset Camera").clicked() {
-                                    self.cam_yaw = 0.55;
-                                    self.cam_pitch = 0.28;
-                                    self.cam_distance = 3.4;
-                                }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} TRIS  |  DIST {:.2}",
-                                        self.total_triangles(),
-                                        self.cam_distance
-                                    ))
-                                    .family(FontFamily::Monospace)
-                                    .size(10.5)
-                                    .color(tokens::INK_SECONDARY),
-                                );
-                            });
+                            if self.mode == StudioMode::Scene3D {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if subtle_button(ui, "Reset Camera").clicked() {
+                                        self.cam_yaw = 0.55;
+                                        self.cam_pitch = 0.28;
+                                        self.cam_distance = 3.4;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} TRIS  |  DIST {:.2}",
+                                            self.total_triangles(),
+                                            self.cam_distance
+                                        ))
+                                        .family(FontFamily::Monospace)
+                                        .size(10.5)
+                                        .color(tokens::INK_SECONDARY),
+                                    );
+                                });
+                            }
                         });
                     });
 
                 let avail = ui.available_size();
                 let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-
-                // Orbit camera interaction
-                if resp.dragged_by(egui::PointerButton::Primary) {
-                    let delta = resp.drag_delta();
-                    self.cam_yaw -= delta.x * 0.008;
-                    self.cam_pitch = (self.cam_pitch + delta.y * 0.008).clamp(-1.35, 1.35);
-                }
-                if resp.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.01 {
-                        self.cam_distance = (self.cam_distance - scroll * 0.004).clamp(1.2, 12.0);
-                    }
-                }
-                if resp.secondary_clicked() {
-                    self.cam_yaw = 0.55;
-                    self.cam_pitch = 0.28;
-                    self.cam_distance = 3.4;
-                }
-
                 let t = self.started_at.elapsed().as_secs_f32();
-                let effective_yaw = if self.turntable {
-                    self.cam_yaw + t * 0.28 * self.spin_speed
-                } else {
-                    self.cam_yaw
-                };
-                let bob_y = if self.bob_amp > 0.001 && self.turntable {
-                    (t * 1.8).sin() * self.bob_amp
-                } else {
-                    0.0
-                };
 
-                if let Some(renderer) = self.renderer.clone() {
-                    let items: Vec<DrawItem> = self
-                        .objects
-                        .iter()
-                        .filter(|o| o.visible)
-                        .filter_map(|o| {
-                            o.mesh.as_ref().map(|m| DrawItem {
-                                object_id: o.id,
-                                model: mat4_mul(mat4_translate([0.0, bob_y, 0.0]), o.transform.matrix()),
-                                color: o.color,
-                                selected: self.selected_id == Some(o.id),
-                                mesh: Arc::new(m.clone()),
-                            })
-                        })
-                        .collect();
+                if self.mode == StudioMode::Canvas2D {
+                    self.paint_2d_canvas_preview(ctx, ui.painter(), rect, t);
+                } else {
+                    // Orbit camera interaction
+                    if resp.dragged_by(egui::PointerButton::Primary) {
+                        let delta = resp.drag_delta();
+                        self.cam_yaw -= delta.x * 0.008;
+                        self.cam_pitch = (self.cam_pitch + delta.y * 0.008).clamp(-1.35, 1.35);
+                    }
+                    if resp.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.01 {
+                            self.cam_distance =
+                                (self.cam_distance - scroll * 0.004).clamp(1.2, 12.0);
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        self.cam_yaw = 0.55;
+                        self.cam_pitch = 0.28;
+                        self.cam_distance = 3.4;
+                    }
 
-                    let params = ViewportDrawParams {
-                        yaw: effective_yaw,
-                        pitch: self.cam_pitch,
-                        distance: self.cam_distance,
-                        time: t,
-                        bg_color: self.bg_color,
-                        rim_color: self.rim_color,
-                        rim_strength: self.rim_strength,
-                        show_grid: self.show_grid,
-                        wireframe: self.wireframe,
-                        items,
+                    let effective_yaw = if self.turntable {
+                        self.cam_yaw + t * 0.28 * self.spin_speed
+                    } else {
+                        self.cam_yaw
                     };
-                    ui.painter()
-                        .add(make_viewport_callback(renderer, rect, params));
-                } else if let Some(err) = &self.renderer_error {
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        err,
-                        FontId::monospace(12.0),
-                        tokens::ERROR,
-                    );
+                    let bob_y = if self.bob_amp > 0.001 && self.turntable {
+                        (t * 1.8).sin() * self.bob_amp
+                    } else {
+                        0.0
+                    };
+
+                    if let Some(renderer) = self.renderer.clone() {
+                        let items: Vec<DrawItem> = self
+                            .objects
+                            .iter()
+                            .filter(|o| o.visible)
+                            .filter_map(|o| {
+                                o.mesh.as_ref().map(|m| DrawItem {
+                                    object_id: o.id,
+                                    model: mat4_mul(
+                                        mat4_translate([0.0, bob_y, 0.0]),
+                                        o.transform.matrix(),
+                                    ),
+                                    color: o.color,
+                                    selected: self.selected_id == Some(o.id),
+                                    mesh: Arc::new(m.clone()),
+                                })
+                            })
+                            .collect();
+
+                        let params = ViewportDrawParams {
+                            yaw: effective_yaw,
+                            pitch: self.cam_pitch,
+                            distance: self.cam_distance,
+                            time: t,
+                            bg_color: self.bg_color,
+                            rim_color: self.rim_color,
+                            rim_strength: self.rim_strength,
+                            show_grid: self.show_grid,
+                            wireframe: self.wireframe,
+                            items,
+                        };
+                        ui.painter()
+                            .add(make_viewport_callback(renderer, rect, params));
+                    } else if let Some(err) = &self.renderer_error {
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            err,
+                            FontId::monospace(12.0),
+                            tokens::ERROR,
+                        );
+                    }
                 }
 
                 // Live Date & Clock overlay preview
@@ -1194,6 +1400,105 @@ impl StudioApp {
                 }
             });
     }
+
+    fn paint_2d_canvas_preview(
+        &mut self,
+        ctx: &egui::Context,
+        p: &egui::Painter,
+        rect: Rect,
+        t: f32,
+    ) {
+        let to_c = |rgb: [f32; 3]| -> Color32 {
+            Color32::from_rgb(
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+        let bg = to_c(self.canvas_2d.bg_color);
+        let fg = to_c(self.canvas_2d.fg_color);
+        let acc = to_c(self.canvas_2d.accent_color);
+        p.rect_filled(rect, 0.0, bg);
+
+        if self.canvas_2d.kind == Backdrop2DKind::Image && !self.canvas_2d.image_path.is_empty() {
+            if self.image_2d_loaded != self.canvas_2d.image_path {
+                self.image_2d_loaded = self.canvas_2d.image_path.clone();
+                self.image_2d_tex = None;
+                if let Ok(img) = image::open(&self.canvas_2d.image_path) {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    self.image_2d_tex =
+                        Some(ctx.load_texture("studio_2d_img", ci, egui::TextureOptions::LINEAR));
+                }
+            }
+            if let Some(tex) = &self.image_2d_tex {
+                let sz = tex.size_vec2();
+                let img_ar = sz.x / sz.y.max(1.0);
+                let vp_ar = rect.width() / rect.height().max(1.0);
+                let uv = if vp_ar > img_ar {
+                    let h = img_ar / vp_ar;
+                    Rect::from_min_max(Pos2::new(0.0, 0.5 - h * 0.5), Pos2::new(1.0, 0.5 + h * 0.5))
+                } else {
+                    let w = vp_ar / img_ar;
+                    Rect::from_min_max(Pos2::new(0.5 - w * 0.5, 0.0), Pos2::new(0.5 + w * 0.5, 1.0))
+                };
+                p.image(tex.id(), rect, uv, Color32::WHITE);
+                return;
+            }
+        }
+
+        let sp = self.canvas_2d.speed;
+        let dens = self.canvas_2d.density;
+        let c = rect.center();
+        let max_r = rect.width().min(rect.height()) * 0.45;
+
+        match self.canvas_2d.kind {
+            Backdrop2DKind::SolarPulse => {
+                let count = (6.0 + dens * 10.0) as usize;
+                for i in 0..count {
+                    let phase = ((i as f32 / count as f32) + t * 0.16 * sp).fract();
+                    let r = phase * max_r;
+                    let alpha = ((1.0 - phase) * 180.0) as u8;
+                    let stroke_col = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), alpha);
+                    p.circle_stroke(c, r, Stroke::new(1.5, stroke_col));
+                }
+                p.circle_filled(c, max_r * 0.08, acc);
+            }
+            Backdrop2DKind::HorizonWave => {
+                let steps = 80usize;
+                let freq = 2.5 + dens * 4.5;
+                let mut pts1 = Vec::with_capacity(steps + 1);
+                let mut pts2 = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let u = i as f32 / steps as f32;
+                    let x = rect.left() + u * rect.width();
+                    let y1 = rect.center().y
+                        + (u * freq * std::f32::consts::PI + t * 1.2 * sp).sin() * rect.height() * 0.1;
+                    let y2 = rect.center().y
+                        + rect.height() * 0.06
+                        + (u * freq * 1.3 * std::f32::consts::PI - t * 0.9 * sp).cos()
+                            * rect.height()
+                            * 0.08;
+                    pts1.push(Pos2::new(x, y1));
+                    pts2.push(Pos2::new(x, y2));
+                }
+                p.add(egui::Shape::line(pts1, Stroke::new(2.0, fg)));
+                p.add(egui::Shape::line(pts2, Stroke::new(2.0, acc)));
+            }
+            Backdrop2DKind::RadialGrid => {
+                let rings = (4.0 + dens * 6.0) as usize;
+                for i in 1..=rings {
+                    let r = (i as f32 / rings as f32) * max_r;
+                    p.circle_stroke(c, r, Stroke::new(1.0, fg.gamma_multiply(0.35)));
+                }
+                let ang = t * 1.4 * sp;
+                let end = Pos2::new(c.x + ang.cos() * max_r, c.y + ang.sin() * max_r);
+                p.line_segment([c, end], Stroke::new(2.5, acc));
+            }
+            Backdrop2DKind::Solid | Backdrop2DKind::Image => {}
+        }
+    }
 }
 
 impl eframe::App for StudioApp {
@@ -1208,7 +1513,7 @@ impl eframe::App for StudioApp {
         self.render_inspector(ctx);
         self.render_viewport(ctx);
 
-        if self.turntable {
+        if self.turntable || (self.mode == StudioMode::Canvas2D && self.canvas_2d.kind != Backdrop2DKind::Solid && self.canvas_2d.kind != Backdrop2DKind::Image) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else if self.clock.enabled {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));

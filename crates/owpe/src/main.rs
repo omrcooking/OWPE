@@ -540,14 +540,18 @@ impl OwpeApp {
             .state
             .library
             .iter()
-            .filter(|w| w.kind == WallpaperKind::Addon && !allowed_ids.contains(&w.id))
+            .filter(|w| {
+                (w.kind == WallpaperKind::Addon || w.id.starts_with("addon-"))
+                    && !allowed_ids.contains(&w.id)
+            })
             .map(|w| w.id.clone())
             .collect();
 
         if !removed_wp_ids.is_empty() {
-            self.state
-                .library
-                .retain(|w| w.kind != WallpaperKind::Addon || allowed_ids.contains(&w.id));
+            self.state.library.retain(|w| {
+                !(w.kind == WallpaperKind::Addon || w.id.starts_with("addon-"))
+                    || allowed_ids.contains(&w.id)
+            });
             let stop_targets: Vec<String> = self
                 .state
                 .assignments
@@ -576,13 +580,28 @@ impl OwpeApp {
                         .first()
                         .map(|p| p.default)
                         .unwrap_or(0.5);
-                    let bundled_scene = std::path::Path::new(&addon.root_dir)
-                        .join("Content")
-                        .join("scene.obj");
+                    let content_dir = std::path::Path::new(&addon.root_dir).join("Content");
+                    let bundled_scene = content_dir.join("scene.obj");
+                    let bundled_style = content_dir.join("scene.json");
                     let default_asset = if bundled_scene.is_file() {
                         bundled_scene.to_string_lossy().to_string()
+                    } else if bundled_style.is_file() {
+                        bundled_style.to_string_lossy().to_string()
                     } else {
                         String::new()
+                    };
+                    let (kind, source, resolution) = if let Some(img_p) = addon.image_path() {
+                        (
+                            WallpaperKind::Image,
+                            img_p.to_string_lossy().to_string(),
+                            "2D Addon".into(),
+                        )
+                    } else {
+                        (
+                            WallpaperKind::Addon,
+                            addon.manifest.addon.id.clone(),
+                            "Addon".into(),
+                        )
                     };
                     self.state.library.push(WallpaperItem {
                         id: wp_id,
@@ -591,9 +610,9 @@ impl OwpeApp {
                             "Addon v{} · {}",
                             addon.manifest.addon.version, addon.manifest.addon.author
                         ),
-                        kind: WallpaperKind::Addon,
-                        source: addon.manifest.addon.id.clone(),
-                        resolution: "Addon".into(),
+                        kind,
+                        source,
+                        resolution,
                         builtin: false,
                         tags: vec!["addon".into(), "owpe".into()],
                         params: WallpaperParams {

@@ -19,7 +19,7 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 rfd = "0.15"
 dirs = "6.0"
 gltf = { version = "1.4", default-features = false, features = ["import", "utils"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 ab_glyph = "0.2"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 

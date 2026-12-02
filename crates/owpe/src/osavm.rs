@@ -56,6 +56,7 @@ pub struct AddonEntry {
     pub script: Option<String>,
     pub shader: Option<String>,
     pub dll: Option<String>,
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,6 +118,15 @@ impl InstalledAddon {
         self.manifest
             .entry
             .dll
+            .as_deref()
+            .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
+            .filter(|p| p.is_file())
+    }
+
+    pub fn image_path(&self) -> Option<PathBuf> {
+        self.manifest
+            .entry
+            .image
             .as_deref()
             .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
             .filter(|p| p.is_file())
