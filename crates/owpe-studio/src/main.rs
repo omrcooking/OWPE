@@ -4,6 +4,8 @@ mod exporter;
 mod mesh;
 mod viewport;
 
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -308,10 +310,38 @@ impl StudioApp {
             return;
         };
         self.canvas_2d.image_path = path.to_string_lossy().to_string();
+        self.canvas_2d.video_path.clear();
         self.canvas_2d.kind = Backdrop2DKind::Image;
         self.image_2d_loaded.clear();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("image");
         self.status_msg = Some((format!("Loaded 2D image '{fname}'."), false));
+    }
+
+    fn import_2d_video(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import 2D Background Video")
+            .add_filter("Videos (MP4, WebM, MOV, MKV, M4V)", &["mp4", "webm", "mov", "mkv", "m4v"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.canvas_2d.video_path = path.to_string_lossy().to_string();
+        self.canvas_2d.image_path.clear();
+        self.canvas_2d.kind = Backdrop2DKind::Video;
+        self.image_2d_loaded.clear();
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("video");
+        self.status_msg = Some((format!("Loaded 2D video '{fname}'."), false));
+    }
+
+    fn clear_2d_media(&mut self) {
+        self.canvas_2d.image_path.clear();
+        self.canvas_2d.video_path.clear();
+        self.image_2d_loaded.clear();
+        self.image_2d_tex = None;
+        if matches!(self.canvas_2d.kind, Backdrop2DKind::Image | Backdrop2DKind::Video) {
+            self.canvas_2d.kind = Backdrop2DKind::SolarPulse;
+        }
+        self.status_msg = Some(("Removed 2D media from scene.".into(), false));
     }
 
     fn send_to_desktop(&mut self) {
@@ -580,8 +610,13 @@ impl StudioApp {
                         if subtle_button(ui, "Import 3D").clicked() {
                             self.import_model();
                         }
-                    } else if subtle_button(ui, "Import Image").clicked() {
-                        self.import_2d_image();
+                    } else {
+                        if subtle_button(ui, "Import Image").clicked() {
+                            self.import_2d_image();
+                        }
+                        if subtle_button(ui, "Import Video").clicked() {
+                            self.import_2d_video();
+                        }
                     }
                     if subtle_button(ui, "Open").clicked() {
                         self.open_scene();
@@ -662,11 +697,11 @@ impl StudioApp {
                     }
 
                     ui.add_space(14.0);
-                    section_header(ui, "CUSTOM 2D IMAGE");
+                    section_header(ui, "CUSTOM 2D MEDIA");
                     ui.add_space(8.0);
                     if ui
                         .add_sized(
-                            Vec2::new(ui.available_width(), 32.0),
+                            Vec2::new(ui.available_width(), 30.0),
                             egui::Button::new(
                                 RichText::new("Load Image (.png / .jpg)")
                                     .size(11.5)
@@ -680,20 +715,50 @@ impl StudioApp {
                     {
                         self.import_2d_image();
                     }
-                    if self.canvas_2d.kind == Backdrop2DKind::Image
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 30.0),
+                            egui::Button::new(
+                                RichText::new("Load Video (.mp4 / .webm)")
+                                    .size(11.5)
+                                    .color(tokens::INK_PRIMARY),
+                            )
+                            .fill(tokens::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(2)),
+                        )
+                        .clicked()
+                    {
+                        self.import_2d_video();
+                    }
+                    let active_media = if self.canvas_2d.kind == Backdrop2DKind::Image
                         && !self.canvas_2d.image_path.is_empty()
                     {
-                        ui.add_space(6.0);
-                        let fname = std::path::Path::new(&self.canvas_2d.image_path)
+                        Some(self.canvas_2d.image_path.clone())
+                    } else if self.canvas_2d.kind == Backdrop2DKind::Video
+                        && !self.canvas_2d.video_path.is_empty()
+                    {
+                        Some(self.canvas_2d.video_path.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(mpath) = active_media {
+                        ui.add_space(8.0);
+                        let fname = std::path::Path::new(&mpath)
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("image");
+                            .unwrap_or("media");
                         ui.label(
                             RichText::new(fname)
                                 .family(FontFamily::Monospace)
                                 .size(10.5)
                                 .color(tokens::ACCENT),
                         );
+                        ui.add_space(4.0);
+                        if subtle_button(ui, "Remove Media").clicked() {
+                            self.clear_2d_media();
+                        }
                     }
                     return;
                 }
@@ -894,16 +959,30 @@ impl StudioApp {
                     if self.mode == StudioMode::Canvas2D {
                         section_header(ui, "2D CANVAS");
                         ui.add_space(8.0);
-                        if self.canvas_2d.kind == Backdrop2DKind::Image {
+                        if matches!(
+                            self.canvas_2d.kind,
+                            Backdrop2DKind::Image | Backdrop2DKind::Video
+                        ) {
+                            let path_lbl = if self.canvas_2d.kind == Backdrop2DKind::Video {
+                                &self.canvas_2d.video_path
+                            } else {
+                                &self.canvas_2d.image_path
+                            };
                             ui.label(
-                                RichText::new(if self.canvas_2d.image_path.is_empty() {
-                                    "No image selected yet."
+                                RichText::new(if path_lbl.is_empty() {
+                                    "No media selected."
                                 } else {
-                                    &self.canvas_2d.image_path
+                                    path_lbl
                                 })
                                 .size(11.0)
                                 .color(tokens::INK_SECONDARY),
                             );
+                            if !path_lbl.is_empty() {
+                                ui.add_space(6.0);
+                                if subtle_button(ui, "Remove from Scene").clicked() {
+                                    self.clear_2d_media();
+                                }
+                            }
                         } else {
                             color_picker_row(ui, "Background", &mut self.canvas_2d.bg_color);
                             ui.add_space(6.0);
@@ -1144,10 +1223,11 @@ impl StudioApp {
                     ui.add_space(12.0);
                     let can_export = match self.mode {
                         StudioMode::Scene3D => self.total_triangles() > 0,
-                        StudioMode::Canvas2D => {
-                            self.canvas_2d.kind != Backdrop2DKind::Image
-                                || !self.canvas_2d.image_path.is_empty()
-                        }
+                        StudioMode::Canvas2D => match self.canvas_2d.kind {
+                            Backdrop2DKind::Image => !self.canvas_2d.image_path.is_empty(),
+                            Backdrop2DKind::Video => !self.canvas_2d.video_path.is_empty(),
+                            _ => true,
+                        },
                     };
                     ui.add_enabled_ui(can_export, |ui| {
                         if ui
@@ -1448,6 +1528,43 @@ impl StudioApp {
             }
         }
 
+        if self.canvas_2d.kind == Backdrop2DKind::Video && !self.canvas_2d.video_path.is_empty() {
+            if self.image_2d_loaded != self.canvas_2d.video_path {
+                self.image_2d_loaded = self.canvas_2d.video_path.clone();
+                self.image_2d_tex = None;
+                if let Some(ci) = extract_video_preview_frame(&self.canvas_2d.video_path) {
+                    self.image_2d_tex =
+                        Some(ctx.load_texture("studio_2d_vid", ci, egui::TextureOptions::LINEAR));
+                }
+            }
+            if let Some(tex) = &self.image_2d_tex {
+                let sz = tex.size_vec2();
+                let img_ar = sz.x / sz.y.max(1.0);
+                let vp_ar = rect.width() / rect.height().max(1.0);
+                let uv = if vp_ar > img_ar {
+                    let h = img_ar / vp_ar;
+                    Rect::from_min_max(Pos2::new(0.0, 0.5 - h * 0.5), Pos2::new(1.0, 0.5 + h * 0.5))
+                } else {
+                    let w = vp_ar / img_ar;
+                    Rect::from_min_max(Pos2::new(0.5 - w * 0.5, 0.0), Pos2::new(0.5 + w * 0.5, 1.0))
+                };
+                p.image(tex.id(), rect, uv, Color32::WHITE);
+                return;
+            }
+            let fname = std::path::Path::new(&self.canvas_2d.video_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                format!("VIDEO READY: {fname}"),
+                FontId::monospace(13.0),
+                tokens::BG_CANVAS,
+            );
+            return;
+        }
+
         let sp = self.canvas_2d.speed;
         let dens = self.canvas_2d.density;
         let c = rect.center();
@@ -1496,7 +1613,7 @@ impl StudioApp {
                 let end = Pos2::new(c.x + ang.cos() * max_r, c.y + ang.sin() * max_r);
                 p.line_segment([c, end], Stroke::new(2.5, acc));
             }
-            Backdrop2DKind::Solid | Backdrop2DKind::Image => {}
+            Backdrop2DKind::Solid | Backdrop2DKind::Image | Backdrop2DKind::Video => {}
         }
     }
 }
@@ -1513,7 +1630,13 @@ impl eframe::App for StudioApp {
         self.render_inspector(ctx);
         self.render_viewport(ctx);
 
-        if self.turntable || (self.mode == StudioMode::Canvas2D && self.canvas_2d.kind != Backdrop2DKind::Solid && self.canvas_2d.kind != Backdrop2DKind::Image) {
+        if self.turntable
+            || (self.mode == StudioMode::Canvas2D
+                && !matches!(
+                    self.canvas_2d.kind,
+                    Backdrop2DKind::Solid | Backdrop2DKind::Image | Backdrop2DKind::Video
+                ))
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else if self.clock.enabled {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -1757,6 +1880,38 @@ fn configure_theme(ctx: &egui::Context) {
 }
 
 const STUDIO_ICON_PNG: &[u8] = include_bytes!("../../../assets/owpe-studio.png");
+
+fn extract_video_preview_frame(video_path: &str) -> Option<egui::ColorImage> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-ss",
+            "0.5",
+            "-i",
+            video_path,
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=960:-1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&out.stdout).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
 
 fn load_studio_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(STUDIO_ICON_PNG).ok()?.to_rgba8();

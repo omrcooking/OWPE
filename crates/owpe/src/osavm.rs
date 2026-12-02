@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 const MAX_ARCHIVE_FILES: usize = 64;
-const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 300 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 // Hard OSAVM execution limits (anti-infinite-loop & anti-memory-bomb)
 const VM_MAX_OPERATIONS: u64 = 40_000;
@@ -57,6 +57,7 @@ pub struct AddonEntry {
     pub shader: Option<String>,
     pub dll: Option<String>,
     pub image: Option<String>,
+    pub video: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -127,6 +128,15 @@ impl InstalledAddon {
         self.manifest
             .entry
             .image
+            .as_deref()
+            .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
+            .filter(|p| p.is_file())
+    }
+
+    pub fn video_path(&self) -> Option<PathBuf> {
+        self.manifest
+            .entry
+            .video
             .as_deref()
             .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
             .filter(|p| p.is_file())

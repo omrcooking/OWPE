@@ -590,7 +590,13 @@ impl OwpeApp {
                     } else {
                         String::new()
                     };
-                    let (kind, source, resolution) = if let Some(img_p) = addon.image_path() {
+                    let (kind, source, resolution) = if let Some(vid_p) = addon.video_path() {
+                        (
+                            WallpaperKind::Video,
+                            vid_p.to_string_lossy().to_string(),
+                            "2D Video Addon".into(),
+                        )
+                    } else if let Some(img_p) = addon.image_path() {
                         (
                             WallpaperKind::Image,
                             img_p.to_string_lossy().to_string(),
