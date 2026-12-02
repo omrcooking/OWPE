@@ -416,6 +416,7 @@ impl OwpeApp {
                             .map(|a| AddonRuntimeSpec {
                                 shader_path: a.shader_path(),
                                 script_path: a.script_path(),
+                                dll_path: a.dll_path(),
                                 permissions: a.manifest.permissions.clone(),
                             })
                     } else {
@@ -506,6 +507,7 @@ impl OwpeApp {
             .map(|a| AddonRuntimeSpec {
                 shader_path: a.shader_path(),
                 script_path: a.script_path(),
+                dll_path: a.dll_path(),
                 permissions: a.manifest.permissions.clone(),
             })
     }
@@ -1143,27 +1145,70 @@ impl OwpeApp {
                             }
 
                             if wp.kind == WallpaperKind::Addon {
-                                if let Some(pdef) = self
+                                let addon_meta = self
                                     .state
                                     .addons
                                     .iter()
                                     .find(|a| a.manifest.addon.id == wp.source)
-                                    .and_then(|a| a.manifest.params.first())
-                                    .cloned()
-                                {
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&pdef.label).size(12.0));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{:.2}", params.custom))
-                                                    .size(12.0)
-                                                    .monospace(),
-                                            );
+                                    .cloned();
+                                if let Some(addon) = addon_meta {
+                                    if let Some(pdef) = addon.manifest.params.first() {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&pdef.label).size(12.0));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{:.2}", params.custom))
+                                                        .size(12.0)
+                                                        .monospace(),
+                                                );
+                                            });
                                         });
-                                    });
-                                    if braun_slider(ui, &mut params.custom, pdef.min..=pdef.max) {
-                                        changed = true;
+                                        if braun_slider(ui, &mut params.custom, pdef.min..=pdef.max) {
+                                            changed = true;
+                                        }
+                                    }
+
+                                    if addon.manifest.permissions.supports_obj {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new("3D Model (.obj)").size(12.0));
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(RichText::new("Load .obj Model").size(12.0))
+                                                .clicked()
+                                            {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .set_title("Load Wavefront 3D Model (.obj)")
+                                                    .add_filter("3D Model (Wavefront OBJ)", &["obj"])
+                                                    .pick_file()
+                                                {
+                                                    params.asset_path =
+                                                        p.to_string_lossy().to_string();
+                                                    changed = true;
+                                                }
+                                            }
+                                            if !params.asset_path.is_empty()
+                                                && ui
+                                                    .button(RichText::new("Default").size(12.0))
+                                                    .clicked()
+                                            {
+                                                params.asset_path.clear();
+                                                changed = true;
+                                            }
+                                        });
+                                        if !params.asset_path.is_empty() {
+                                            let fname = std::path::Path::new(&params.asset_path)
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(&params.asset_path);
+                                            ui.label(
+                                                RichText::new(fname)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(tokens::INK_MUTED),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1432,11 +1477,22 @@ impl OwpeApp {
                                                 }
                                             });
                                         });
-                                        let perm_str = if addon.manifest.permissions.read_time {
-                                            format!("v{} · perm: time", addon.manifest.addon.version)
+                                        let mut perms = Vec::new();
+                                        if addon.manifest.permissions.native_dll {
+                                            perms.push("native dll");
+                                        }
+                                        if addon.manifest.permissions.read_time {
+                                            perms.push("time");
+                                        }
+                                        let perm_label = if perms.is_empty() {
+                                            "sandbox".to_string()
                                         } else {
-                                            format!("v{} · perm: none", addon.manifest.addon.version)
+                                            perms.join(", ")
                                         };
+                                        let perm_str = format!(
+                                            "v{} · {}",
+                                            addon.manifest.addon.version, perm_label
+                                        );
                                         ui.label(
                                             RichText::new(perm_str)
                                                 .size(10.5)

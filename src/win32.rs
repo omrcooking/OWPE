@@ -12,13 +12,14 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     PeekMessageW, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, HWND_BOTTOM, MSG, PM_REMOVE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL,
@@ -313,6 +314,21 @@ pub fn set_studio_window_visible(visible: bool) {
             }
         }
     }
+}
+
+/// Returns normalized desktop cursor coordinates `(0..1, 0..1)` relative to a monitor rect,
+/// plus whether the left mouse button is pressed.
+pub fn get_cursor_normalized(x: i32, y: i32, width: i32, height: i32) -> (f32, f32, bool) {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let nx = ((pt.x - x) as f32 / width.max(1) as f32).clamp(0.0, 1.0);
+            let ny = ((pt.y - y) as f32 / height.max(1) as f32).clamp(0.0, 1.0);
+            let down = (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000) != 0;
+            return (nx, ny, down);
+        }
+    }
+    (0.5, 0.5, false)
 }
 
 pub fn is_fullscreen_app_active() -> bool {

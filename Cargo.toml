@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "owpe-sdk", "addons/owpe_3d"]
+
 [package]
 name = "owpe"
 version = "0.1.0"
@@ -7,6 +10,8 @@ description = "OWPE — Native DirectX 12 (siftx12) Open Wallpaper Engine for Wi
 
 [dependencies]
 siftx12 = { path = "../siftx12" }
+owpe-sdk = { path = "owpe-sdk" }
+libloading = "0.8"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -25,6 +30,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

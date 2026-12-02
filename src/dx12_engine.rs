@@ -15,8 +15,9 @@ use siftx12::{
 };
 
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
-use crate::osavm::{AddonPermissions, OwpeSecureVm};
+use crate::osavm::{AddonPermissions, NativeDllAddon, OwpeSecureVm};
 use crate::win32;
+use owpe_sdk::OwpeFrameContext;
 
 const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -50,6 +51,7 @@ struct VSOut {
 pub struct AddonRuntimeSpec {
     pub shader_path: Option<PathBuf>,
     pub script_path: Option<PathBuf>,
+    pub dll_path: Option<PathBuf>,
     pub permissions: AddonPermissions,
 }
 
@@ -411,6 +413,8 @@ fn run_dx12_worker(
     let mut video_pipe: Option<VideoPipe> = None;
     let mut addon_pso: Option<PipelineState> = None;
     let mut addon_vm: Option<OwpeSecureVm> = None;
+    let mut addon_dll: Option<NativeDllAddon> = None;
+    let mut dll_rgba_buf: Vec<u8> = Vec::new();
     let mut addon_uniforms: [f32; 4] = [0.0; 4];
     let mut loaded_source = String::new();
     let mut sim_time: f32 = 0.0;
@@ -461,6 +465,8 @@ fn run_dx12_worker(
             media_dims = (0, 0);
             addon_pso = None;
             addon_vm = None;
+            addon_dll = None;
+            dll_rgba_buf.clear();
             addon_uniforms = [0.0; 4];
             needs_static_redraw = true;
 
@@ -494,26 +500,45 @@ fn run_dx12_worker(
                 }
                 WallpaperKind::Addon => {
                     if let Some(spec) = addon_spec.as_ref() {
-                        if let Some(script_path) = spec.script_path.as_deref() {
-                            if let Ok(vm) = OwpeSecureVm::load_from_file(script_path, &spec.permissions) {
-                                addon_vm = Some(vm);
+                        if let Some(dll_path) = spec.dll_path.as_deref() {
+                            if let Ok(dll) = NativeDllAddon::load(dll_path) {
+                                // Render native DLL addons at crisp 960x540 (scaled by DX12 bilinear pass)
+                                let aspect = (w_u32 as f32 / h_u32.max(1) as f32).clamp(0.5, 3.0);
+                                let dw = ((540.0 * aspect).round() as u32).clamp(320, 1280) & !1;
+                                let dh = 540u32;
+                                let byte_len = (dw as usize) * (dh as usize) * 4;
+                                if let Ok(desc) = BufferDesc::new(byte_len as u64, HeapType::Upload) {
+                                    if let Ok(buf) = device.create_buffer(&desc) {
+                                        dll_rgba_buf = vec![0u8; byte_len];
+                                        media_dims = (dw, dh);
+                                        media_buffer = Some(buf);
+                                        addon_dll = Some(dll);
+                                    }
+                                }
                             }
                         }
-                        if let Some(shader_path) = spec.shader_path.as_deref() {
-                            if let Ok(user_hlsl) = std::fs::read_to_string(shader_path) {
-                                let full_hlsl = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
-                                if let Ok(ps) = compile_hlsl(&full_hlsl, "ps_addon", ShaderStage::Pixel, false) {
-                                    if let Ok(desc) = GraphicsPipelineDesc::new(
-                                        &root_sig,
-                                        &vs_bytecode,
-                                        &[PixelFormat::R8G8B8A8Unorm],
-                                    ) {
-                                        let desc = desc
-                                            .with_pixel_shader(&ps)
-                                            .with_cull_mode(CullMode::None)
-                                            .with_topology_type(PrimitiveTopology::TriangleList);
-                                        if let Ok(pso) = device.create_graphics_pipeline(&desc) {
-                                            addon_pso = Some(pso);
+                        if addon_dll.is_none() {
+                            if let Some(script_path) = spec.script_path.as_deref() {
+                                if let Ok(vm) = OwpeSecureVm::load_from_file(script_path, &spec.permissions) {
+                                    addon_vm = Some(vm);
+                                }
+                            }
+                            if let Some(shader_path) = spec.shader_path.as_deref() {
+                                if let Ok(user_hlsl) = std::fs::read_to_string(shader_path) {
+                                    let full_hlsl = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
+                                    if let Ok(ps) = compile_hlsl(&full_hlsl, "ps_addon", ShaderStage::Pixel, false) {
+                                        if let Ok(desc) = GraphicsPipelineDesc::new(
+                                            &root_sig,
+                                            &vs_bytecode,
+                                            &[PixelFormat::R8G8B8A8Unorm],
+                                        ) {
+                                            let desc = desc
+                                                .with_pixel_shader(&ps)
+                                                .with_cull_mode(CullMode::None)
+                                                .with_topology_type(PrimitiveTopology::TriangleList);
+                                            if let Ok(pso) = device.create_graphics_pipeline(&desc) {
+                                                addon_pso = Some(pso);
+                                            }
                                         }
                                     }
                                 }
@@ -544,9 +569,33 @@ fn run_dx12_worker(
             sim_time += dt * params.speed.clamp(0.05, 3.0);
         }
 
-        // Execute addon script inside OWPE Secure Addon Virtual Machine (OSAVM)
+        // Execute addon script (OSAVM) or native DLL renderer
         if item.kind == WallpaperKind::Addon {
-            if let Some(vm) = addon_vm.as_ref() {
+            if let (Some(dll), Some(buf)) = (addon_dll.as_mut(), media_buffer.as_mut()) {
+                let (mx, my, mdown) = win32::get_cursor_normalized(x, y, width, height);
+                let asset_bytes = params.asset_path.as_bytes();
+                let frame_ctx = OwpeFrameContext {
+                    width: media_dims.0,
+                    height: media_dims.1,
+                    time: sim_time,
+                    dt,
+                    speed: params.speed,
+                    density: params.density,
+                    custom: params.custom,
+                    palette: params.palette_index(),
+                    mouse_x: mx,
+                    mouse_y: my,
+                    mouse_down: u32::from(mdown),
+                    asset_path_ptr: if asset_bytes.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        asset_bytes.as_ptr()
+                    },
+                    asset_path_len: asset_bytes.len(),
+                };
+                dll.render(&frame_ctx, &mut dll_rgba_buf);
+                let _ = buf.write_bytes(0, &dll_rgba_buf);
+            } else if let Some(vm) = addon_vm.as_ref() {
                 if let Ok(vals) = vm.eval_frame(sim_time, dt, params.speed, params.density, params.custom) {
                     addon_uniforms = vals;
                 }
@@ -586,7 +635,13 @@ fn run_dx12_worker(
 
         let active_pso = match item.kind {
             WallpaperKind::Video | WallpaperKind::Image => &media_pso,
-            WallpaperKind::Addon => addon_pso.as_ref().unwrap_or(&shader_pso),
+            WallpaperKind::Addon => {
+                if addon_dll.is_some() {
+                    &media_pso
+                } else {
+                    addon_pso.as_ref().unwrap_or(&shader_pso)
+                }
+            }
             WallpaperKind::Shader => &shader_pso,
         };
 

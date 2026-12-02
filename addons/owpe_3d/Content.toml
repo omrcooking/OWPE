@@ -1,0 +1,20 @@
+[addon]
+id = "owpe-3d"
+name = "OWPE 3D Studio"
+version = "1.0.0"
+author = "OWPE Official"
+description = "Interactive real-time 3D renderer with .obj model loading and mouse orbit"
+
+[entry]
+dll = "Content/owpe_3d.dll"
+
+[permissions]
+native_dll = true
+supports_obj = true
+
+[[params]]
+key = "zoom"
+label = "Camera Distance"
+min = 1.8
+max = 5.5
+default = 3.1

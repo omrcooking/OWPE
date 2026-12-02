@@ -49,6 +49,8 @@ pub struct WallpaperParams {
     pub fit: FitMode,
     #[serde(default = "default_palette")]
     pub palette: String,
+    #[serde(default)]
+    pub asset_path: String,
 }
 
 fn default_speed() -> f32 {
@@ -72,6 +74,7 @@ impl Default for WallpaperParams {
             custom: 0.5,
             fit: FitMode::Cover,
             palette: "charcoal".to_string(),
+            asset_path: String::new(),
         }
     }
 }
@@ -177,6 +180,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "charcoal".into(),
+                    asset_path: String::new(),
                 },
             },
             WallpaperItem {
@@ -194,6 +198,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "paper".into(),
+                    asset_path: String::new(),
                 },
             },
             WallpaperItem {
@@ -211,6 +216,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "amber".into(),
+                    asset_path: String::new(),
                 },
             },
             WallpaperItem {
@@ -228,6 +234,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "slate".into(),
+                    asset_path: String::new(),
                 },
             },
             WallpaperItem {
@@ -245,6 +252,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "charcoal".into(),
+                    asset_path: String::new(),
                 },
             },
             WallpaperItem {
@@ -262,6 +270,7 @@ impl AppState {
                     custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "paper".into(),
+                    asset_path: String::new(),
                 },
             },
         ]

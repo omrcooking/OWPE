@@ -2295,6 +2295,8 @@ dependencies = [
  "dirs",
  "eframe",
  "image",
+ "libloading 0.8.9",
+ "owpe-sdk",
  "rfd",
  "rhai",
  "serde",
@@ -2304,6 +2306,17 @@ dependencies = [
  "tray-icon",
  "windows",
  "zip",
+]
+
+[[package]]
+name = "owpe-sdk"
+version = "0.1.0"
+
+[[package]]
+name = "owpe_3d"
+version = "0.1.0"
+dependencies = [
+ "owpe-sdk",
 ]
 
 [[package]]

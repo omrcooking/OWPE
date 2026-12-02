@@ -1,0 +1,8 @@
+[package]
+name = "owpe-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Official Rust SDK for building native .dll addons for OWPE (Open Wallpaper Engine)"
+
+[dependencies]

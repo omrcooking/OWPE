@@ -1,3 +1,5 @@
+use libloading::Library;
+use owpe_sdk::{OwpeFrameContext, RawAddonHandle, OWPE_ADDON_ABI_VERSION};
 use rhai::{AST, Engine, Scope};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -8,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 const MAX_ARCHIVE_FILES: usize = 64;
-const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SINGLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 // Hard OSAVM execution limits (anti-infinite-loop & anti-memory-bomb)
 const VM_MAX_OPERATIONS: u64 = 40_000;
@@ -53,12 +55,17 @@ fn default_author() -> String {
 pub struct AddonEntry {
     pub script: Option<String>,
     pub shader: Option<String>,
+    pub dll: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddonPermissions {
     #[serde(default)]
     pub read_time: bool,
+    #[serde(default)]
+    pub native_dll: bool,
+    #[serde(default)]
+    pub supports_obj: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +108,15 @@ impl InstalledAddon {
         self.manifest
             .entry
             .shader
+            .as_deref()
+            .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
+            .filter(|p| p.is_file())
+    }
+
+    pub fn dll_path(&self) -> Option<PathBuf> {
+        self.manifest
+            .entry
+            .dll
             .as_deref()
             .and_then(|rel| safe_join(Path::new(&self.root_dir), rel))
             .filter(|p| p.is_file())
@@ -363,5 +379,81 @@ impl OwpeSecureVm {
             .map(|g| *g)
             .unwrap_or([0.0; 4]);
         Ok(out)
+    }
+}
+
+type FnApiVersion = unsafe extern "C" fn() -> u32;
+type FnCreate = unsafe extern "C" fn() -> RawAddonHandle;
+type FnDestroy = unsafe extern "C" fn(RawAddonHandle);
+type FnRender = unsafe extern "C" fn(RawAddonHandle, *const OwpeFrameContext, *mut u8, usize);
+
+/// Dynamically loaded native `.dll` addon built against `owpe-sdk`.
+pub struct NativeDllAddon {
+    _lib: Library,
+    handle: RawAddonHandle,
+    destroy_fn: FnDestroy,
+    render_fn: FnRender,
+}
+
+impl NativeDllAddon {
+    pub fn load(dll_path: &Path) -> Result<Self, String> {
+        unsafe {
+            let lib = Library::new(dll_path)
+                .map_err(|e| format!("Failed to load native addon DLL: {e}"))?;
+
+            let api_ver_fn: libloading::Symbol<'_, FnApiVersion> = lib
+                .get(b"owpe_addon_api_version\0")
+                .map_err(|e| format!("Missing owpe_addon_api_version export: {e}"))?;
+            let ver = api_ver_fn();
+            if ver != OWPE_ADDON_ABI_VERSION {
+                return Err(format!(
+                    "Incompatible addon ABI version {ver} (expected {OWPE_ADDON_ABI_VERSION})"
+                ));
+            }
+
+            let create_fn: libloading::Symbol<'_, FnCreate> = lib
+                .get(b"owpe_addon_create\0")
+                .map_err(|e| format!("Missing owpe_addon_create export: {e}"))?;
+            let destroy_fn: FnDestroy = *lib
+                .get::<FnDestroy>(b"owpe_addon_destroy\0")
+                .map_err(|e| format!("Missing owpe_addon_destroy export: {e}"))?;
+            let render_fn: FnRender = *lib
+                .get::<FnRender>(b"owpe_addon_render\0")
+                .map_err(|e| format!("Missing owpe_addon_render export: {e}"))?;
+
+            let handle = create_fn();
+            if handle.is_null() {
+                return Err("owpe_addon_create returned null handle".into());
+            }
+
+            Ok(Self {
+                _lib: lib,
+                handle,
+                destroy_fn,
+                render_fn,
+            })
+        }
+    }
+
+    pub fn render(&mut self, ctx: &OwpeFrameContext, rgba_out: &mut [u8]) {
+        unsafe {
+            (self.render_fn)(
+                self.handle,
+                ctx as *const OwpeFrameContext,
+                rgba_out.as_mut_ptr(),
+                rgba_out.len(),
+            );
+        }
+    }
+}
+
+impl Drop for NativeDllAddon {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.destroy_fn)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
     }
 }
