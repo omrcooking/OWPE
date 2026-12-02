@@ -574,6 +574,14 @@ impl OwpeApp {
                         .first()
                         .map(|p| p.default)
                         .unwrap_or(0.5);
+                    let bundled_scene = std::path::Path::new(&addon.root_dir)
+                        .join("Content")
+                        .join("scene.obj");
+                    let default_asset = if bundled_scene.is_file() {
+                        bundled_scene.to_string_lossy().to_string()
+                    } else {
+                        String::new()
+                    };
                     self.state.library.push(WallpaperItem {
                         id: wp_id,
                         title: addon.manifest.addon.name.clone(),
@@ -588,6 +596,7 @@ impl OwpeApp {
                         tags: vec!["addon".into(), "owpe".into()],
                         params: WallpaperParams {
                             custom: custom_default,
+                            asset_path: default_asset,
                             ..WallpaperParams::default()
                         },
                     });

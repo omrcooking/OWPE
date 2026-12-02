@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "owpe-sdk", "owpe-sl", "addons/owpe_3d"]
+members = [".", "owpe-sdk", "owpe-sl", "addons/owpe_3d", "crates/owpe-studio"]
 
 [package]
 name = "owpe"

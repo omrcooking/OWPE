@@ -2375,6 +2375,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "owpe-studio"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "glow",
+ "owpe-sdk",
+ "rfd",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "owpe_3d"
 version = "0.1.0"
 dependencies = [
