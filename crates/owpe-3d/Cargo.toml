@@ -9,4 +9,4 @@ description = "Official OWPE 3D interactive model viewer & renderer addon (.dll)
 crate-type = ["cdylib"]
 
 [dependencies]
-owpe-sdk = { path = "../../owpe-sdk" }
+owpe-sdk = { path = "../owpe-sdk" }

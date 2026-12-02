@@ -65,7 +65,7 @@ enum TrayAction {
     StopAll,
 }
 
-const OWPE_ICON_PNG: &[u8] = include_bytes!("../assets/owpe.png");
+const OWPE_ICON_PNG: &[u8] = include_bytes!("../../../assets/owpe.png");
 
 fn load_window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(OWPE_ICON_PNG).ok()?.to_rgba8();
