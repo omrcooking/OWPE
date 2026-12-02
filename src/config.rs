@@ -133,10 +133,10 @@ impl Default for GraphicsApi {
 impl GraphicsApi {
     pub fn label(self) -> &'static str {
         match self {
-            GraphicsApi::OpenGl => "OpenGL (önerilmez)",
-            GraphicsApi::Dx11 => "DX11 (önerilmez)",
-            GraphicsApi::Dx12 => "DX12 (Varsayılan)",
-            GraphicsApi::Vulkan => "Vulkan (Yüksek Performans)",
+            GraphicsApi::OpenGl => "OpenGL (Not Recommended)",
+            GraphicsApi::Dx11 => "DX11 (Not Recommended)",
+            GraphicsApi::Dx12 => "DX12 (Default)",
+            GraphicsApi::Vulkan => "Vulkan (High Performance)",
         }
     }
 }

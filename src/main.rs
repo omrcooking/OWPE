@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod dx11_engine;
 mod dx12_engine;
+mod gl_engine;
 mod osavm;
 mod win32;
 
@@ -438,6 +440,7 @@ impl OwpeApp {
                             assign.paused,
                             state.settings.target_fps,
                             addon_spec,
+                            state.settings.graphics_api,
                         ) {
                             error_banner = Some(err);
                         }
@@ -647,6 +650,7 @@ impl OwpeApp {
                     paused,
                     self.state.settings.target_fps,
                     addon_spec,
+                    self.state.settings.graphics_api,
                 )
             });
 
@@ -1296,8 +1300,14 @@ impl OwpeApp {
                                 .color(tokens::INK_SECONDARY),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let api_badge = match self.state.settings.graphics_api {
+                                GraphicsApi::OpenGl => "OpenGL",
+                                GraphicsApi::Dx11 => "DX11",
+                                GraphicsApi::Dx12 => "siftx12 · DX12",
+                                GraphicsApi::Vulkan => "Vulkan (DX12)",
+                            };
                             ui.label(
-                                RichText::new("siftx12 · DX12")
+                                RichText::new(api_badge)
                                     .size(11.0)
                                     .monospace()
                                     .color(tokens::INK_MUTED),
@@ -1952,16 +1962,55 @@ impl eframe::App for OwpeApp {
                         if resp.clicked() && !selected {
                             self.state.settings.graphics_api = api;
                             let _ = self.state.save();
+                            // Live-switch all active wallpaper workers to the new Graphics API
+                            let active_assigns: Vec<(String, MonitorAssignment)> = self
+                                .state
+                                .assignments
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            let paused = self.global_paused.load(Ordering::SeqCst)
+                                || self.auto_paused.load(Ordering::SeqCst);
+                            for (target, assign) in active_assigns {
+                                if let Some(item) = self
+                                    .state
+                                    .library
+                                    .iter()
+                                    .find(|w| w.id == assign.wallpaper_id)
+                                    .cloned()
+                                {
+                                    if let Some(rect) = resolve_target_rect(
+                                        &target,
+                                        &self.monitors,
+                                        self.virtual_bounds,
+                                    ) {
+                                        let addon_spec = self.addon_spec_for(&item);
+                                        if let Ok(mut eng) = self.engine.lock() {
+                                            if let Err(err) = eng.apply(
+                                                &target,
+                                                rect,
+                                                item,
+                                                assign.params,
+                                                paused,
+                                                self.state.settings.target_fps,
+                                                addon_spec,
+                                                api,
+                                            ) {
+                                                self.error_banner = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ui.add_space(3.0);
                     }
 
-                    if self.state.settings.graphics_api != GraphicsApi::Dx12 {
+                    if self.state.settings.graphics_api == GraphicsApi::Vulkan {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Note: Current renderer runs on DirectX 12 (siftx12); \
-                                 preference is saved and falls back to DX12 until the selected backend is added.",
+                                "Vulkan backend is pending; falls back to DirectX 12 for now.",
                             )
                             .size(11.0)
                             .color(tokens::INK_MUTED),

@@ -15,29 +15,31 @@ use siftx12::{
     compile_hlsl,
 };
 
-use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
+use crate::config::{GraphicsApi, WallpaperItem, WallpaperKind, WallpaperParams};
+use crate::dx11_engine;
+use crate::gl_engine;
 use crate::osavm::{AddonPermissions, NativeDllAddon, OwpeSecureVm};
 use crate::win32;
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 
-const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
-const HLSL_3D_SOURCE: &str = include_str!("shader_3d.hlsl");
+pub(crate) const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
+pub(crate) const HLSL_3D_SOURCE: &str = include_str!("shader_3d.hlsl");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Scene3DCb {
-    mvp: [[f32; 4]; 4],
-    model: [[f32; 4]; 4],
-    cam_pos: [f32; 4],
-    base_col: [f32; 4],
-    rim_col: [f32; 4],
-    bg_col: [f32; 4],
-    pad0: [f32; 4],
-    pad1: [f32; 4],
+pub(crate) struct Scene3DCb {
+    pub(crate) mvp: [[f32; 4]; 4],
+    pub(crate) model: [[f32; 4]; 4],
+    pub(crate) cam_pos: [f32; 4],
+    pub(crate) base_col: [f32; 4],
+    pub(crate) rim_col: [f32; 4],
+    pub(crate) bg_col: [f32; 4],
+    pub(crate) pad0: [f32; 4],
+    pub(crate) pad1: [f32; 4],
 }
 
-fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for r in 0..4 {
         for c in 0..4 {
@@ -50,7 +52,7 @@ fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     out
 }
 
-fn mat4_transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for r in 0..4 {
         for c in 0..4 {
@@ -60,7 +62,7 @@ fn mat4_transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     out
 }
 
-fn mat4_rot_y(a: f32) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_rot_y(a: f32) -> [[f32; 4]; 4] {
     let (s, c) = a.sin_cos();
     [
         [c, 0.0, s, 0.0],
@@ -70,7 +72,7 @@ fn mat4_rot_y(a: f32) -> [[f32; 4]; 4] {
     ]
 }
 
-fn mat4_rot_x(a: f32) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_rot_x(a: f32) -> [[f32; 4]; 4] {
     let (s, c) = a.sin_cos();
     [
         [1.0, 0.0, 0.0, 0.0],
@@ -80,7 +82,7 @@ fn mat4_rot_x(a: f32) -> [[f32; 4]; 4] {
     ]
 }
 
-fn mat4_perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
     let f = 1.0 / (fov_y * 0.5).tan();
     let nf = 1.0 / (near - far);
     [
@@ -91,7 +93,7 @@ fn mat4_perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4
     ]
 }
 
-fn mat4_look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
     let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let cross = |a: [f32; 3], b: [f32; 3]| {
@@ -118,7 +120,7 @@ fn mat4_look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 
     ]
 }
 
-fn palette_3d_colors(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+pub(crate) fn palette_3d_colors(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     match idx {
         1 => (
             [0.949, 0.937, 0.910], // paper bg
@@ -148,11 +150,11 @@ fn palette_3d_colors(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     }
 }
 
-fn as_byte_slice<T>(val: &T) -> &[u8] {
+pub(crate) fn as_byte_slice<T>(val: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
 }
 
-const ADDON_HLSL_PRELUDE: &str = r#"
+pub(crate) const ADDON_HLSL_PRELUDE: &str = r#"
 cbuffer FrameParams : register(b0) {
     float u_time;
     float u_width;
@@ -186,7 +188,7 @@ pub struct AddonRuntimeSpec {
 }
 
 #[derive(Debug, Clone)]
-enum WorkerMsg {
+pub(crate) enum WorkerMsg {
     Update {
         item: WallpaperItem,
         params: WallpaperParams,
@@ -198,6 +200,7 @@ enum WorkerMsg {
 }
 
 struct WorkerHandle {
+    api: GraphicsApi,
     tx: Sender<WorkerMsg>,
     join: Option<JoinHandle<()>>,
 }
@@ -226,6 +229,7 @@ impl Dx12Engine {
         self.workers.len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         target: &str,
@@ -235,6 +239,7 @@ impl Dx12Engine {
         paused: bool,
         fps: u32,
         addon: Option<AddonRuntimeSpec>,
+        api: GraphicsApi,
     ) -> Result<(), String> {
         if target == "span" {
             let to_remove: Vec<String> = self
@@ -252,15 +257,21 @@ impl Dx12Engine {
             w.stop();
         }
 
+        // If backend Graphics API changed, stop old worker and recreate on new API
         if let Some(existing) = self.workers.get(target) {
-            let _ = existing.tx.send(WorkerMsg::Update {
-                item,
-                params,
-                fps,
-                addon,
-            });
-            let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
-            return Ok(());
+            if existing.api == api {
+                let _ = existing.tx.send(WorkerMsg::Update {
+                    item,
+                    params,
+                    fps,
+                    addon,
+                });
+                let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
+                return Ok(());
+            }
+            if let Some(old) = self.workers.remove(target) {
+                old.stop();
+            }
         }
 
         let (tx, rx) = mpsc::channel();
@@ -268,19 +279,26 @@ impl Dx12Engine {
         let (x, y, width, height) = rect;
 
         let join = thread::Builder::new()
-            .name(format!("owpe-dx12-{target}"))
-            .spawn(move || {
-                run_dx12_worker(
+            .name(format!("owpe-gpu-{target}"))
+            .spawn(move || match api {
+                GraphicsApi::Dx11 => dx11_engine::run_dx11_worker(
                     x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
-                );
+                ),
+                GraphicsApi::OpenGl => gl_engine::run_gl_worker(
+                    x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
+                ),
+                GraphicsApi::Dx12 | GraphicsApi::Vulkan => run_dx12_worker(
+                    x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
+                ),
             })
-            .map_err(|e| format!("Failed to spawn DX12 render thread: {e}"))?;
+            .map_err(|e| format!("Failed to spawn GPU render thread: {e}"))?;
 
         match init_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {
                 self.workers.insert(
                     target.to_string(),
                     WorkerHandle {
+                        api,
                         tx,
                         join: Some(join),
                     },
@@ -291,7 +309,7 @@ impl Dx12Engine {
                 let _ = join.join();
                 Err(err)
             }
-            Err(_) => Err("Timed out initializing siftx12 DirectX 12 wallpaper host.".into()),
+            Err(_) => Err("Timed out initializing GPU wallpaper host.".into()),
         }
     }
 
@@ -342,7 +360,7 @@ impl Drop for Dx12Engine {
     }
 }
 
-fn shader_index(key: &str) -> u32 {
+pub(crate) fn shader_index(key: &str) -> u32 {
     match key {
         "sun-study" => 1,
         "oscilloscope" => 2,
@@ -353,15 +371,15 @@ fn shader_index(key: &str) -> u32 {
     }
 }
 
-struct VideoPipe {
+pub(crate) struct VideoPipe {
     child: Child,
-    width: u32,
-    height: u32,
-    frame_buf: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frame_buf: Vec<u8>,
 }
 
 impl VideoPipe {
-    fn spawn(path: &str, max_w: u32, max_h: u32, fps: u32) -> Result<Self, String> {
+    pub(crate) fn spawn(path: &str, max_w: u32, max_h: u32, fps: u32) -> Result<Self, String> {
         // Keep video decode resolution crisp and memory-light (capped at 1280x720)
         let w = max_w.min(1280) & !1;
         let h = max_h.min(720) & !1;
@@ -404,7 +422,7 @@ impl VideoPipe {
         })
     }
 
-    fn read_next_frame(&mut self) -> bool {
+    pub(crate) fn read_next_frame(&mut self) -> bool {
         if let Some(stdout) = self.child.stdout.as_mut() {
             stdout.read_exact(&mut self.frame_buf).is_ok()
         } else {

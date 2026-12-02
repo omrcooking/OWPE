@@ -2294,6 +2294,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "eframe",
+ "glow",
  "image",
  "libloading 0.8.9",
  "owpe-sdk",
