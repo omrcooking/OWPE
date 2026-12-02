@@ -2,6 +2,7 @@
 name = "owpe"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "OWPE — Native DirectX 12 (siftx12) Open Wallpaper Engine for Windows"
 
 [dependencies]
