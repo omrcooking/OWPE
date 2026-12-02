@@ -567,12 +567,12 @@ impl OwpeApp {
                         id: wp_id,
                         title: addon.manifest.addon.name.clone(),
                         subtitle: format!(
-                            "OSAVM Addon v{} · {}",
+                            "Addon v{} · {}",
                             addon.manifest.addon.version, addon.manifest.addon.author
                         ),
                         kind: WallpaperKind::Addon,
                         source: addon.manifest.addon.id.clone(),
-                        resolution: "OSAVM · DX12".into(),
+                        resolution: "Addon".into(),
                         builtin: false,
                         tags: vec!["addon".into(), "owpe".into()],
                         params: WallpaperParams {
@@ -699,9 +699,9 @@ impl OwpeApp {
                 StrokeKind::Inside,
             );
             let label = match wp.kind {
-                WallpaperKind::Video => "VIDEO · DX12",
-                WallpaperKind::Image => "IMAGE · DX12",
-                WallpaperKind::Addon => "OSAVM · ADDON",
+                WallpaperKind::Video => "VIDEO",
+                WallpaperKind::Image => "IMAGE",
+                WallpaperKind::Addon => "ADDON",
                 WallpaperKind::Shader => "SHADER",
             };
             painter.text(
@@ -1337,40 +1337,21 @@ impl OwpeApp {
                         }
                     }
 
-                    // OSAVM — OWPE Secure Addon Virtual Machine section (OFF by default)
+                    // Addons section (OFF by default)
                     ui.add_space(16.0);
                     ui.separator();
                     ui.add_space(10.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("ADDONS · OSAVM")
-                                .size(11.0)
-                                .strong()
-                                .color(tokens::INK_SECONDARY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let badge = if self.state.settings.addons_enabled {
-                                RichText::new("SANDBOX ON")
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(tokens::STATUS_ACTIVE)
-                            } else {
-                                RichText::new("DISABLED")
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(tokens::INK_MUTED)
-                            };
-                            ui.label(badge);
-                        });
-                    });
+                    ui.label(
+                        RichText::new("ADDONS")
+                            .size(11.0)
+                            .strong()
+                            .color(tokens::INK_SECONDARY),
+                    );
                     ui.add_space(6.0);
 
                     let mut want_addons = self.state.settings.addons_enabled;
-                    if ui
-                        .checkbox(&mut want_addons, "Enable .owpe Addon VM")
-                        .changed()
-                    {
+                    if ui.checkbox(&mut want_addons, "Enable Addons").changed() {
                         if want_addons && !self.state.settings.addons_risk_accepted {
                             self.consent_checkbox = false;
                             self.show_addon_consent = true;
@@ -1385,7 +1366,7 @@ impl OwpeApp {
                         if ui
                             .add_sized(
                                 Vec2::new(ui.available_width(), 28.0),
-                                egui::Button::new(RichText::new("Import .owpe Addon").size(12.0)),
+                                egui::Button::new(RichText::new("Import .owpe").size(12.0)),
                             )
                             .clicked()
                         {
@@ -1887,13 +1868,13 @@ impl eframe::App for OwpeApp {
         self.render_inspector(ctx);
         self.render_main_stage(ctx);
 
-        // Explicit Risk Consent Modal before enabling OSAVM Addons
+        // Explicit Risk Consent Modal before enabling Addons
         if self.show_addon_consent {
-            egui::Window::new("OWPE Secure Addon Virtual Machine — Risk Notice")
+            egui::Window::new("Enable Addons")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(430.0, 220.0))
+                .fixed_size(Vec2::new(410.0, 200.0))
                 .frame(
                     Frame::new()
                         .fill(tokens::BG_SURFACE)
@@ -1903,7 +1884,7 @@ impl eframe::App for OwpeApp {
                 )
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Third-Party .owpe Addon Security Notice")
+                        RichText::new("Third-Party .owpe Risk Notice")
                             .size(15.0)
                             .strong()
                             .color(tokens::INK_PRIMARY),
@@ -1911,10 +1892,9 @@ impl eframe::App for OwpeApp {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "Addons are disabled by default. Although OWPE executes scripts inside \
-                             the sandboxed OWPE Secure Addon Virtual Machine (OSAVM) with no file, \
-                             network, or process access and strict operation/memory limits, third-party \
-                             .owpe packages and GPU shaders still run untrusted code.",
+                            "Addons are disabled by default. Scripts run in an isolated sandbox \
+                             with no file, network, or process access, but third-party .owpe \
+                             packages still execute untrusted code and shaders.",
                         )
                         .size(12.0)
                         .color(tokens::INK_SECONDARY),
@@ -1932,7 +1912,7 @@ impl eframe::App for OwpeApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let confirm_btn = egui::Button::new(
-                                RichText::new("Accept & Enable OSAVM")
+                                RichText::new("Accept & Enable")
                                     .size(12.0)
                                     .strong()
                                     .color(tokens::ACCENT_INK),
