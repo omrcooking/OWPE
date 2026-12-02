@@ -553,21 +553,21 @@ impl StudioApp {
                     .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Drag region on title
-                    let title_resp = ui.interact(
-                        Rect::from_min_size(ui.cursor().min, Vec2::new(220.0, 44.0)),
-                        ui.id().with("drag_title"),
-                        Sense::click_and_drag(),
-                    );
-                    if title_resp.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                    if title_resp.double_clicked() {
-                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
-                    }
+                // Full title-bar background drag region (buttons rendered after this take priority)
+                let title_resp = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("drag_title"),
+                    Sense::click_and_drag(),
+                );
+                if title_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if title_resp.double_clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                }
 
+                ui.horizontal_centered(|ui| {
                     // Signal mark + Brand
                     let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
                     ui.painter().rect_filled(mark_rect, 1.0, tokens::ACCENT);
