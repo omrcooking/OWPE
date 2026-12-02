@@ -345,7 +345,7 @@ impl Owpe3DAddon {
         }
     }
 
-    /// Fast silhouette anti-aliasing pass on high-contrast depth/color edges.
+    /// 2-pass directional FXAA-style silhouette anti-aliasing on depth/edge boundaries.
     fn apply_silhouette_aa(&mut self, rgba: &mut [u8], w: usize, h: usize) {
         if w < 3 || h < 3 {
             return;
@@ -353,9 +353,9 @@ impl Owpe3DAddon {
         if self.aa_scratch.len() != rgba.len() {
             self.aa_scratch.resize(rgba.len(), 255);
         }
-        self.aa_scratch.copy_from_slice(rgba);
-        let src = &self.aa_scratch;
 
+        // Mark 2-pixel band around silhouette edges using depth buffer
+        let mut mask = vec![0u8; w * h];
         for y in 1..(h - 1) {
             let row = y * w;
             for x in 1..(w - 1) {
@@ -365,31 +365,58 @@ impl Owpe3DAddon {
                 let zr = self.zbuf[idx + 1];
                 let zu = self.zbuf[idx - w];
                 let zd = self.zbuf[idx + w];
-
-                // Detect silhouette boundary (finite depth adjacent to background or big depth jump)
                 let edge = (zc.is_infinite() != zl.is_infinite())
                     || (zc.is_infinite() != zr.is_infinite())
                     || (zc.is_infinite() != zu.is_infinite())
                     || (zc.is_infinite() != zd.is_infinite())
                     || (zc.is_finite()
-                        && ((zc - zl).abs() > 0.35
-                            || (zc - zr).abs() > 0.35
-                            || (zc - zu).abs() > 0.35
-                            || (zc - zd).abs() > 0.35));
-
+                        && ((zc - zl).abs() > 0.25
+                            || (zc - zr).abs() > 0.25
+                            || (zc - zu).abs() > 0.25
+                            || (zc - zd).abs() > 0.25));
                 if edge {
+                    mask[idx] = 1;
+                    mask[idx - 1] = 1;
+                    mask[idx + 1] = 1;
+                    mask[idx - w] = 1;
+                    mask[idx + w] = 1;
+                }
+            }
+        }
+
+        // Two lightweight directional Gaussian/FXAA passes strictly on silhouette pixels
+        for _ in 0..2 {
+            self.aa_scratch.copy_from_slice(rgba);
+            let src = &self.aa_scratch;
+            for y in 1..(h - 1) {
+                let row = y * w;
+                for x in 1..(w - 1) {
+                    let idx = row + x;
+                    if mask[idx] == 0 {
+                        continue;
+                    }
                     let p = idx * 4;
                     let pl = (idx - 1) * 4;
                     let pr = (idx + 1) * 4;
                     let pu = (idx - w) * 4;
                     let pd = (idx + w) * 4;
+                    let pul = (idx - w - 1) * 4;
+                    let pur = (idx - w + 1) * 4;
+                    let pdl = (idx + w - 1) * 4;
+                    let pdr = (idx + w + 1) * 4;
                     for c in 0..3 {
+                        // 3x3 weighted kernel [1 2 1; 2 4 2; 1 2 1] / 16
                         let sum = src[p + c] as u32 * 4
-                            + src[pl + c] as u32
-                            + src[pr + c] as u32
-                            + src[pu + c] as u32
-                            + src[pd + c] as u32;
-                        rgba[p + c] = (sum / 8) as u8;
+                            + (src[pl + c] as u32
+                                + src[pr + c] as u32
+                                + src[pu + c] as u32
+                                + src[pd + c] as u32)
+                                * 2
+                            + src[pul + c] as u32
+                            + src[pur + c] as u32
+                            + src[pdl + c] as u32
+                            + src[pdr + c] as u32;
+                        rgba[p + c] = (sum >> 4) as u8;
                     }
                 }
             }
