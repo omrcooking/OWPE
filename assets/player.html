@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OWPE Wallpaper Runtime</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #141413;
+    user-select: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+  canvas#shader-canvas,
+  video#video-layer,
+  img#image-layer,
+  iframe#web-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: none;
+  }
+  video#video-layer, img#image-layer {
+    object-fit: cover;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="shader-canvas"></canvas>
+  <video id="video-layer" autoplay loop playsinline preload="auto"></video>
+  <img id="image-layer" alt="" />
+  <iframe id="web-layer" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('shader-canvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const videoEl = document.getElementById('video-layer');
+  const imageEl = document.getElementById('image-layer');
+  const webEl = document.getElementById('web-layer');
+
+  const PALETTES = {
+    charcoal: { bg: '#161614', fg: '#E6E2D8', muted: '#3D3B36', accent: '#D94326' },
+    paper:    { bg: '#F2EFE8', fg: '#1B1A18', muted: '#CFC9BC', accent: '#D94326' },
+    slate:    { bg: '#14191F', fg: '#DCE3EA', muted: '#2A3642', accent: '#E07A3F' },
+    amber:    { bg: '#12110E', fg: '#F0B44B', muted: '#332C1E', accent: '#E86A2C' },
+    moss:     { bg: '#151A16', fg: '#D8E0D5', muted: '#2B362E', accent: '#C96A3B' }
+  };
+
+  let state = {
+    kind: 'shader',
+    source: 'topo-contour',
+    paused: false,
+    fps: 60,
+    params: {
+      speed: 0.75,
+      density: 0.65,
+      volume: 0.0,
+      fit: 'cover',
+      palette: 'charcoal'
+    }
+  };
+
+  let rafId = null;
+  let lastFrameTime = 0;
+  let simTime = 0;
+  let drops = [];
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    initRain(w, h);
+  }
+
+  function initRain(w, h) {
+    const count = Math.floor(55 + (state.params.density || 0.6) * 140);
+    drops = [];
+    for (let i = 0; i < count; i++) {
+      drops.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        r: 1.2 + Math.random() * 3.2,
+        vy: 30 + Math.random() * 140,
+        drift: (Math.random() - 0.5) * 6,
+        tail: 14 + Math.random() * 48
+      });
+    }
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  function pal() {
+    return PALETTES[state.params.palette] || PALETTES.charcoal;
+  }
+
+  // Smooth value noise for topographic contours
+  function hash2(x, y) {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+  function noise2(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = x - ix, fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash2(ix, iy);
+    const b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1);
+    const d = hash2(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  }
+  function fbm(x, y, t) {
+    let v = 0, amp = 0.55, freq = 1.0;
+    for (let i = 0; i < 3; i++) {
+      v += amp * noise2(x * freq + t * 0.14 * (i + 1), y * freq - t * 0.09 * (i + 1));
+      freq *= 2.05;
+      amp *= 0.48;
+    }
+    return v;
+  }
+
+  function renderTopoContour(w, h, t) {
+    const p = pal();
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle survey registration grid
+    const grid = 96;
+    ctx.strokeStyle = p.muted;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = grid; x < w; x += grid) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, h);
+    }
+    for (let y = grid; y < h; y += grid) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(w, y + 0.5);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    const cell = Math.max(14, Math.round(30 - (state.params.density || 0.6) * 14));
+    const cols = Math.ceil(w / cell) + 1;
+    const rows = Math.ceil(h / cell) + 1;
+    const field = new Float32Array(cols * rows);
+    const scale = 0.0028;
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        field[r * cols + c] = fbm(c * cell * scale, r * cell * scale, t);
+      }
+    }
+
+    const levels = Math.round(7 + (state.params.density || 0.6) * 9);
+    for (let l = 1; l < levels; l++) {
+      const thresh = 0.16 + (l / levels) * 0.72;
+      const isMajor = l % 3 === 0;
+      ctx.strokeStyle = isMajor ? p.accent : p.fg;
+      ctx.globalAlpha = isMajor ? 0.85 : 0.28;
+      ctx.lineWidth = isMajor ? 1.5 : 0.9;
+      ctx.beginPath();
+
+      for (let r = 0; r < rows - 1; r++) {
+        for (let c = 0; c < cols - 1; c++) {
+          const i = r * cols + c;
+          const v0 = field[i];
+          const v1 = field[i + 1];
+          const v2 = field[i + cols + 1];
+          const v3 = field[i + cols];
+
+          const b0 = v0 > thresh ? 1 : 0;
+          const b1 = v1 > thresh ? 2 : 0;
+          const b2 = v2 > thresh ? 4 : 0;
+          const b3 = v3 > thresh ? 8 : 0;
+          const idx = b0 | b1 | b2 | b3;
+          if (idx === 0 || idx === 15) continue;
+
+          const x = c * cell, y = r * cell;
+          const interp = (a, b) => (thresh - a) / ((b - a) || 1e-5);
+          const top = [x + interp(v0, v1) * cell, y];
+          const right = [x + cell, y + interp(v1, v2) * cell];
+          const bottom = [x + interp(v3, v2) * cell, y + cell];
+          const left = [x, y + interp(v0, v3) * cell];
+
+          const seg = (p1, p2) => { ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]); };
+          switch (idx) {
+            case 1: case 14: seg(left, top); break;
+            case 2: case 13: seg(top, right); break;
+            case 3: case 12: seg(left, right); break;
+            case 4: case 11: seg(right, bottom); break;
+            case 5: seg(left, top); seg(right, bottom); break;
+            case 6: case 9: seg(top, bottom); break;
+            case 7: case 8: seg(left, bottom); break;
+            case 10: seg(top, right); seg(left, bottom); break;
+          }
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function renderSunStudy(w, h, t) {
+    const p = pal();
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle concrete architectural blocks & drifting sunlight louvers
+    const angle = -0.35 + Math.sin(t * 0.18) * 0.25;
+    const slats = Math.round(6 + (state.params.density || 0.55) * 10);
+
+    ctx.save();
+    ctx.translate(w * 0.5, h * 0.5);
+    ctx.rotate(angle);
+    const span = Math.hypot(w, h) * 1.1;
+    const step = span / slats;
+
+    for (let i = -slats; i <= slats; i++) {
+      const offset = ((t * 14) % step) + i * step;
+      const bandW = step * 0.44;
+      ctx.fillStyle = p.fg;
+      ctx.globalAlpha = 0.08 + 0.03 * Math.sin(i * 0.8 + t * 0.4);
+      ctx.fillRect(-span, offset, span * 2, bandW);
+    }
+    ctx.restore();
+
+    // Precision architectural drafting frame & sun azimuth dial
+    const margin = Math.min(w, h) * 0.08;
+    ctx.strokeStyle = p.muted;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(margin, margin, w - margin * 2, h - margin * 2);
+
+    // Sun position arc
+    const cx = w * 0.72, cy = h * 0.52;
+    const rad = Math.min(w, h) * 0.26;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const sunAngle = t * 0.25;
+    const sx = cx + Math.cos(sunAngle) * rad;
+    const sy = cy + Math.sin(sunAngle) * rad;
+
+    ctx.strokeStyle = p.accent;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(sx, sy);
+    ctx.stroke();
+
+    ctx.fillStyle = p.accent;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  function renderOscilloscope(w, h, t) {
+    const p = pal();
+    // Phosphor persistence clear
+    ctx.fillStyle = p.bg;
+    ctx.globalAlpha = 0.24;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 1;
+
+    // Precision instrument graticule
+    const cols = 10, rows = 8;
+    const dx = w / cols, dy = h / rows;
+    ctx.strokeStyle = p.muted;
+    ctx.globalAlpha = 0.25;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let c = 1; c < cols; c++) {
+      ctx.moveTo(c * dx + 0.5, 0);
+      ctx.lineTo(c * dx + 0.5, h);
+    }
+    for (let r = 1; r < rows; r++) {
+      ctx.moveTo(0, r * dy + 0.5);
+      ctx.lineTo(w, r * dy + 0.5);
+    }
+    ctx.stroke();
+
+    // Primary harmonic wave
+    const freqA = 2 + Math.round((state.params.density || 0.6) * 3);
+    const freqB = freqA + 1;
+    const cx = w * 0.5, cy = h * 0.5;
+    const rx = w * 0.34, ry = h * 0.34;
+    const pts = 420;
+
+    ctx.strokeStyle = p.fg;
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let i = 0; i <= pts; i++) {
+      const a = (i / pts) * Math.PI * 2;
+      const x = cx + Math.sin(a * freqA + t * 0.7) * rx;
+      const y = cy + Math.sin(a * freqB + t * 0.45) * ry;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Secondary carrier trace across centerline
+    ctx.strokeStyle = p.accent;
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let x = 0; x <= w; x += 6) {
+      const nx = x / w;
+      const y = cy + Math.sin(nx * Math.PI * (4 + freqA) + t * 1.8) * (h * 0.08)
+                   * Math.cos(nx * Math.PI * 2 - t * 0.5);
+      if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  function renderRainGlass(w, h, t, dt) {
+    const p = pal();
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle dusk architectural horizon bars
+    ctx.fillStyle = p.muted;
+    ctx.globalAlpha = 0.22;
+    ctx.fillRect(0, h * 0.62, w, 1);
+    ctx.fillRect(0, h * 0.64, w, h * 0.36);
+
+    const speedMul = Math.max(0.1, state.params.speed || 1.0);
+    for (const d of drops) {
+      d.y += d.vy * dt * speedMul;
+      d.x += (d.drift + Math.sin(t + d.y * 0.01) * 4) * dt * speedMul;
+      if (d.y - d.tail > h) {
+        d.y = -Math.random() * 40;
+        d.x = Math.random() * w;
+      }
+
+      // Rain streak
+      ctx.strokeStyle = p.fg;
+      ctx.globalAlpha = 0.22;
+      ctx.lineWidth = Math.max(0.8, d.r * 0.45);
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y);
+      ctx.lineTo(d.x - d.drift * 0.15, d.y - d.tail);
+      ctx.stroke();
+
+      // Droplet bead
+      ctx.fillStyle = d.r > 3.6 ? p.accent : p.fg;
+      ctx.globalAlpha = d.r > 3.6 ? 0.65 : 0.45;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function renderOrrery(w, h, t) {
+    const p = pal();
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w * 0.5, cy = h * 0.5;
+    const maxR = Math.min(w, h) * 0.42;
+    const rings = Math.round(4 + (state.params.density || 0.6) * 4);
+
+    // Outer vernier degree ticks
+    ctx.strokeStyle = p.muted;
+    ctx.lineWidth = 1;
+    for (let deg = 0; deg < 360; deg += 5) {
+      const rad = (deg * Math.PI) / 180;
+      const major = deg % 30 === 0;
+      const r1 = maxR + (major ? 14 : 7);
+      ctx.globalAlpha = major ? 0.6 : 0.28;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(rad) * maxR, cy + Math.sin(rad) * maxR);
+      ctx.lineTo(cx + Math.cos(rad) * r1, cy + Math.sin(rad) * r1);
+      ctx.stroke();
+    }
+
+    // Center sun pivot
+    ctx.fillStyle = p.accent;
+    ctx.globalAlpha = 0.95;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    const bodies = [];
+    for (let i = 1; i <= rings; i++) {
+      const r = (maxR * i) / rings;
+      ctx.strokeStyle = p.muted;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const ang = t * (0.65 / (i * 0.55 + 0.4)) + i * 1.4;
+      const bx = cx + Math.cos(ang) * r;
+      const by = cy + Math.sin(ang) * r;
+      bodies.push([bx, by]);
+
+      ctx.fillStyle = i === rings ? p.accent : p.fg;
+      ctx.globalAlpha = 0.9;
+      ctx.beginPath();
+      ctx.arc(bx, by, i === rings ? 4.5 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Conjunction chords between consecutive bodies
+    ctx.strokeStyle = p.fg;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < bodies.length - 1; i++) {
+      ctx.moveTo(bodies[i][0], bodies[i][1]);
+      ctx.lineTo(bodies[i + 1][0], bodies[i + 1][1]);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  function renderKineticGrid(w, h, t) {
+    const p = pal();
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const spacing = Math.max(24, Math.round(58 - (state.params.density || 0.6) * 28));
+    const len = spacing * 0.42;
+    const cols = Math.ceil(w / spacing);
+    const rows = Math.ceil(h / spacing);
+
+    ctx.lineCap = 'square';
+    for (let r = 0; r <= rows; r++) {
+      for (let c = 0; c <= cols; c++) {
+        const x = c * spacing;
+        const y = r * spacing;
+        const nx = x / w, ny = y / h;
+        const angle = Math.sin(nx * 5.2 + t * 0.8) * Math.cos(ny * 4.1 - t * 0.6) * Math.PI;
+        const emphasis = Math.abs(Math.sin(angle));
+
+        ctx.strokeStyle = emphasis > 0.92 ? p.accent : p.fg;
+        ctx.globalAlpha = emphasis > 0.92 ? 0.9 : 0.35 + emphasis * 0.35;
+        ctx.lineWidth = emphasis > 0.92 ? 1.8 : 1.1;
+
+        const dx = Math.cos(angle) * len;
+        const dy = Math.sin(angle) * len;
+        ctx.beginPath();
+        ctx.moveTo(x - dx, y - dy);
+        ctx.lineTo(x + dx, y + dy);
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function tick(now) {
+    rafId = requestAnimationFrame(tick);
+    if (state.kind !== 'shader' || state.paused) {
+      lastFrameTime = now;
+      return;
+    }
+
+    const minDelta = 1000 / Math.max(10, Math.min(120, state.fps || 60));
+    if (now - lastFrameTime < minDelta - 1) return;
+    const dt = Math.min(0.05, (now - lastFrameTime) / 1000 || 0.016);
+    lastFrameTime = now;
+
+    simTime += dt * Math.max(0.05, state.params.speed ?? 1.0);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    switch (state.source) {
+      case 'sun-study':    renderSunStudy(w, h, simTime); break;
+      case 'oscilloscope': renderOscilloscope(w, h, simTime); break;
+      case 'rain-glass':   renderRainGlass(w, h, simTime, dt); break;
+      case 'orrery':       renderOrrery(w, h, simTime); break;
+      case 'kinetic-grid': renderKineticGrid(w, h, simTime); break;
+      default:             renderTopoContour(w, h, simTime); break;
+    }
+  }
+
+  function applyMediaLayer() {
+    canvas.style.display = 'none';
+    videoEl.style.display = 'none';
+    imageEl.style.display = 'none';
+    webEl.style.display = 'none';
+
+    const fit = state.params.fit || 'cover';
+
+    if (state.kind === 'shader') {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      canvas.style.display = 'block';
+      initRain(window.innerWidth, window.innerHeight);
+      // Force an immediate frame even if paused
+      const wasPaused = state.paused;
+      state.paused = false;
+      tick(performance.now() + 100);
+      state.paused = wasPaused;
+      return;
+    }
+
+    if (state.kind === 'video') {
+      videoEl.style.display = 'block';
+      videoEl.style.objectFit = fit;
+      const targetUrl = '/media?path=' + encodeURIComponent(state.source);
+      if (videoEl.dataset.src !== targetUrl) {
+        videoEl.dataset.src = targetUrl;
+        videoEl.src = targetUrl;
+      }
+      const vol = Math.max(0, Math.min(1, state.params.volume ?? 0));
+      videoEl.volume = vol;
+      videoEl.muted = vol <= 0.001;
+      videoEl.playbackRate = Math.max(0.25, Math.min(2.5, state.params.speed ?? 1.0));
+      if (state.paused) {
+        videoEl.pause();
+      } else {
+        videoEl.play().catch(() => {});
+      }
+      return;
+    }
+
+    if (state.kind === 'image') {
+      videoEl.pause();
+      imageEl.style.display = 'block';
+      imageEl.style.objectFit = fit;
+      const targetUrl = '/media?path=' + encodeURIComponent(state.source);
+      if (imageEl.src !== targetUrl) imageEl.src = targetUrl;
+      return;
+    }
+
+    if (state.kind === 'web' || state.kind === 'htmlproject') {
+      videoEl.pause();
+      webEl.style.display = 'block';
+      const targetUrl = state.kind === 'htmlproject'
+        ? '/html?path=' + encodeURIComponent(state.source)
+        : state.source;
+      if (webEl.dataset.src !== targetUrl) {
+        webEl.dataset.src = targetUrl;
+        webEl.src = targetUrl;
+      }
+    }
+  }
+
+  window.__OWPE_SET_STATE__ = function(next) {
+    state = {
+      ...state,
+      ...next,
+      params: { ...state.params, ...(next.params || {}) }
+    };
+    applyMediaLayer();
+  };
+
+  window.__OWPE_SET_PAUSED__ = function(paused) {
+    state.paused = !!paused;
+    if (state.kind === 'video') {
+      if (state.paused) videoEl.pause();
+      else videoEl.play().catch(() => {});
+    }
+  };
+
+  rafId = requestAnimationFrame(tick);
+  applyMediaLayer();
+})();
+</script>
+</body>
+</html>

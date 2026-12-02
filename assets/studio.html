@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OWPE — Open Wallpaper Engine</title>
+<style>
+/*__STUDIO_CSS__*/
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar" id="titlebar">
+    <div class="brand drag-region">
+      <span class="brand-mark">OWPE</span>
+      <span class="brand-sub">Open Wallpaper Engine</span>
+    </div>
+    <div class="drag-spacer drag-region" aria-hidden="true"></div>
+    <div class="topbar-actions">
+      <button type="button" class="btn" id="btn-import-file" title="Import local video, image, or HTML scene">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M8 2v9M4.5 5.5L8 2l3.5 3.5M2.5 11.5v2h11v-2"/>
+        </svg>
+        Import File
+      </button>
+      <button type="button" class="btn" id="btn-import-url" title="Add live web URL wallpaper">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M6.5 9.5l3-3M5.5 11.5a3 3 0 010-4.2l1.5-1.5a3 3 0 014.2 0M10.5 4.5a3 3 0 010 4.2L9 10.2a3 3 0 01-4.2 0"/>
+        </svg>
+        Add URL
+      </button>
+      <button type="button" class="btn btn-ghost" id="btn-toggle-pause" aria-label="Pause or resume active wallpapers">
+        Pause All
+      </button>
+      <button type="button" class="btn btn-danger" id="btn-stop-all" title="Stop all wallpapers and restore Windows desktop">
+        Stop Desktop
+      </button>
+      <div class="win-controls" role="group" aria-label="Window controls">
+        <button type="button" class="win-btn" id="btn-win-min" aria-label="Minimize window" title="Minimize">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M2 6h8"/>
+          </svg>
+        </button>
+        <button type="button" class="win-btn" id="btn-win-max" aria-label="Maximize or restore window" title="Maximize">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="2.2" y="2.2" width="7.6" height="7.6"/>
+          </svg>
+        </button>
+        <button type="button" class="win-btn win-btn-close" id="btn-win-close" aria-label="Close window" title="Close">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <main class="main-col">
+      <div class="banner-error" id="error-banner" role="alert" hidden>
+        <span id="error-text"></span>
+        <button type="button" class="btn btn-ghost" id="btn-dismiss-error" aria-label="Dismiss error">Dismiss</button>
+      </div>
+
+      <!-- Monitor Stage -->
+      <section class="monitor-stage" aria-labelledby="stage-heading">
+        <div class="section-head">
+          <h1 class="section-title" id="stage-heading">Display Stage</h1>
+          <span class="section-meta mono" id="monitor-summary">Detecting monitors...</span>
+        </div>
+        <div class="stage-grid">
+          <div class="monitor-diagram">
+            <div class="monitor-canvas-inner" id="monitor-diagram" role="group" aria-label="Connected monitors"></div>
+          </div>
+          <div class="preview-box">
+            <iframe class="preview-frame" id="preview-frame" title="Selected wallpaper live preview" src="/player"></iframe>
+            <div class="preview-caption">
+              <span class="preview-caption-title" id="preview-title">No wallpaper selected</span>
+              <span class="mono" id="preview-meta">—</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Wallpaper Catalog -->
+      <section aria-labelledby="catalog-heading">
+        <div class="section-head">
+          <h2 class="section-title" id="catalog-heading">Wallpaper Index</h2>
+          <span class="section-meta mono" id="catalog-count">0 items</span>
+        </div>
+
+        <div class="catalog-controls">
+          <div class="filter-tabs" role="group" aria-label="Filter by media type">
+            <button type="button" class="filter-tab" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-tab" data-filter="shader" aria-pressed="false">Procedural</button>
+            <button type="button" class="filter-tab" data-filter="video" aria-pressed="false">Video</button>
+            <button type="button" class="filter-tab" data-filter="image" aria-pressed="false">Image</button>
+            <button type="button" class="filter-tab" data-filter="web" aria-pressed="false">Web / HTML</button>
+          </div>
+          <label for="search-input" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;">Filter wallpapers</label>
+          <input type="search" id="search-input" class="search-input" placeholder="Filter by title or tag..." autocomplete="off" />
+        </div>
+
+        <div class="catalog-grid" id="catalog-grid">
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Precision Inspector Rail -->
+    <aside class="inspector" aria-label="Wallpaper and engine inspector">
+      <section class="inspector-section">
+        <h2 class="inspector-title" id="insp-title">Select a Wallpaper</h2>
+        <p class="inspector-subtitle mono" id="insp-sub">Choose an item from the index</p>
+        <div class="action-row">
+          <button type="button" class="btn btn-primary" id="btn-apply" disabled>
+            Apply to Display
+          </button>
+          <button type="button" class="btn btn-danger" id="btn-remove-item" hidden title="Remove imported wallpaper from library">
+            Remove
+          </button>
+        </div>
+      </section>
+
+      <section class="inspector-section" id="params-section">
+        <div class="section-head" style="margin-bottom: var(--sp-3);">
+          <h3 class="section-title">Parameters</h3>
+          <span class="section-meta mono" id="target-monitor-label">DISPLAY 1</span>
+        </div>
+        <div class="control-group">
+          <div class="field" id="field-speed">
+            <div class="field-head">
+              <label for="param-speed">Motion Speed</label>
+              <span class="field-val mono" id="val-speed">1.00x</span>
+            </div>
+            <input type="range" id="param-speed" min="0.1" max="2.5" step="0.05" value="1.0" />
+          </div>
+
+          <div class="field" id="field-density">
+            <div class="field-head">
+              <label for="param-density">Field Density</label>
+              <span class="field-val mono" id="val-density">60%</span>
+            </div>
+            <input type="range" id="param-density" min="0.1" max="1.0" step="0.05" value="0.6" />
+          </div>
+
+          <div class="field" id="field-volume" hidden>
+            <div class="field-head">
+              <label for="param-volume">Audio Volume</label>
+              <span class="field-val mono" id="val-volume">0%</span>
+            </div>
+            <input type="range" id="param-volume" min="0" max="1" step="0.05" value="0" />
+          </div>
+
+          <div class="field" id="field-palette">
+            <div class="field-head">
+              <span>Surface Palette</span>
+              <span class="field-val mono" id="val-palette">charcoal</span>
+            </div>
+            <div class="swatches" role="group" aria-label="Color palette">
+              <button type="button" class="swatch" data-palette="charcoal" aria-pressed="true" aria-label="Charcoal palette" style="background: linear-gradient(135deg, #161614 65%, #D94326 65%);"></button>
+              <button type="button" class="swatch" data-palette="paper" aria-pressed="false" aria-label="Paper palette" style="background: linear-gradient(135deg, #F2EFE8 65%, #1B1A18 65%);"></button>
+              <button type="button" class="swatch" data-palette="slate" aria-pressed="false" aria-label="Slate palette" style="background: linear-gradient(135deg, #14191F 65%, #E07A3F 65%);"></button>
+              <button type="button" class="swatch" data-palette="amber" aria-pressed="false" aria-label="Amber palette" style="background: linear-gradient(135deg, #12110E 65%, #F0B44B 65%);"></button>
+              <button type="button" class="swatch" data-palette="moss" aria-pressed="false" aria-label="Moss palette" style="background: linear-gradient(135deg, #151A16 65%, #C96A3B 65%);"></button>
+            </div>
+          </div>
+
+          <div class="field" id="field-fit" hidden>
+            <div class="field-head">
+              <span>Scaling Fit</span>
+            </div>
+            <div class="seg-group" role="group" aria-label="Media scaling mode">
+              <button type="button" class="seg-btn" data-fit="cover" aria-pressed="true">Cover</button>
+              <button type="button" class="seg-btn" data-fit="contain" aria-pressed="false">Contain</button>
+              <button type="button" class="seg-btn" data-fit="fill" aria-pressed="false">Stretch</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="inspector-section">
+        <div class="section-head" style="margin-bottom: var(--sp-3);">
+          <h3 class="section-title">Engine</h3>
+          <span class="section-meta mono">Win32</span>
+        </div>
+
+        <div class="field" style="margin-bottom: var(--sp-3);">
+          <div class="field-head">
+            <span>Frame Rate Cap</span>
+            <span class="field-val mono" id="val-fps">60 FPS</span>
+          </div>
+          <div class="seg-group" role="group" aria-label="Frame rate limit">
+            <button type="button" class="seg-btn" data-fps="24" aria-pressed="false">24</button>
+            <button type="button" class="seg-btn" data-fps="30" aria-pressed="false">30</button>
+            <button type="button" class="seg-btn" data-fps="60" aria-pressed="true">60</button>
+          </div>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            Auto-pause on fullscreen
+            <span class="desc">Freezes rendering during games &amp; video</span>
+          </div>
+          <button type="button" class="switch" id="sw-autopause" role="switch" aria-checked="true" aria-label="Auto-pause on fullscreen"></button>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            Span across all displays
+            <span class="desc">Single canvas across virtual desktop</span>
+          </div>
+          <button type="button" class="switch" id="sw-span" role="switch" aria-checked="false" aria-label="Span across all displays"></button>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            Minimize to system tray
+            <span class="desc">Keep wallpapers running when closed</span>
+          </div>
+          <button type="button" class="switch" id="sw-tray" role="switch" aria-checked="true" aria-label="Minimize to system tray"></button>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            Start with Windows
+            <span class="desc">Launch minimized on sign-in</span>
+          </div>
+          <button type="button" class="switch" id="sw-autostart" role="switch" aria-checked="false" aria-label="Start with Windows"></button>
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<!-- Add Web URL Dialog -->
+<div class="modal-backdrop" id="url-modal" hidden role="dialog" aria-modal="true" aria-labelledby="url-modal-title">
+  <div class="modal">
+    <h2 id="url-modal-title">Add Live Web Wallpaper</h2>
+    <p>Enter any interactive webpage, shader demo, or local dev server URL.</p>
+    <form id="url-form">
+      <label for="input-url" style="display:block;font-size:12px;margin-bottom:4px;">URL</label>
+      <input type="url" id="input-url" class="text-input mono" placeholder="https://..." required />
+      <label for="input-url-title" style="display:block;font-size:12px;margin-bottom:4px;">Label (optional)</label>
+      <input type="text" id="input-url-title" class="text-input" placeholder="e.g. Live Weather Map" />
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-url">Cancel</button>
+        <button type="submit" class="btn btn-primary">Add to Index</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+/*__STUDIO_JS__*/
+</script>
+</body>
+</html>

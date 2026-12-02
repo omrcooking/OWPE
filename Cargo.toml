@@ -1,0 +1,32 @@
+[package]
+name = "owpe"
+version = "0.1.0"
+edition = "2021"
+description = "OWPE — Open Wallpaper Engine for Windows written in Rust"
+
+[dependencies]
+tao = "0.31"
+wry = "0.48"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rfd = "0.15"
+tray-icon = "0.19"
+dirs = "6.0"
+url = "2.5"
+mime_guess = "2.0"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
