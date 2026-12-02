@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::{
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
     as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
-    mat4_transpose, palette_3d_colors, shader_index, AddonRuntimeSpec, Scene3DCb, VideoPipe,
+    mat4_transpose, resolve_3d_scene_colors, shader_index, AddonRuntimeSpec, Scene3DCb, VideoPipe,
     WorkerMsg, ADDON_HLSL_PRELUDE, HLSL_3D_SOURCE, HLSL_SOURCE,
 };
 use crate::osavm::{NativeDllAddon, OwpeSecureVm};
@@ -680,17 +680,36 @@ pub fn run_dx11_worker(
                     let proj = mat4_perspective_rh(45.0_f32.to_radians(), aspect, 0.1, 80.0);
                     let view_m = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
                     let vp_m = mat4_mul(proj, view_m);
-                    let model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw));
+                    let (bg_rgb, base_rgb, rim_rgb, spin_mul, bob_amp, audio_ok) =
+                        resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+                    let (audio_lvl, audio_bass) = if audio_ok {
+                        crate::audio::current_level()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let pulse_scale = 1.0 + audio_bass * 0.14;
+                    let bob_y = if bob_amp > 0.001 {
+                        (sim_time * 1.8).sin() * bob_amp
+                    } else {
+                        0.0
+                    };
+                    let mut model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw * spin_mul));
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            model_mesh[r][c] *= pulse_scale;
+                        }
+                    }
+                    model_mesh[1][3] += bob_y;
                     let model_floor = mat4_rot_y(yaw * 0.25);
-                    let (bg_rgb, base_rgb, rim_rgb) = palette_3d_colors(params.palette_index());
                     let contour_sheen = ((params.density - 0.75) / 0.25).clamp(0.0, 1.0);
+                    let rim_boost = (params.density + audio_lvl * 0.65).clamp(0.0, 1.5);
 
                     mesh_cb_data = Some(Scene3DCb {
                         mvp: mat4_transpose(mat4_mul(vp_m, model_mesh)),
                         model: mat4_transpose(model_mesh),
                         cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], sim_time],
                         base_col: [base_rgb[0], base_rgb[1], base_rgb[2], contour_sheen],
-                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], params.density],
+                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], rim_boost],
                         bg_col: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0],
                         pad0: [0.0; 4],
                         pad1: [0.0; 4],
@@ -733,7 +752,8 @@ pub fn run_dx11_worker(
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
             if render_gpu_3d {
-                let (bg_rgb, _, _) = palette_3d_colors(params.palette_index());
+                let (bg_rgb, _, _, _, _, _) =
+                    resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
                 let clear_col = [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0];
                 context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), &dsv);
                 context.ClearRenderTargetView(&rtv, &clear_col);

@@ -209,6 +209,7 @@ impl PrimitiveKind {
 pub enum MeshSource {
     Primitive(PrimitiveKind),
     ObjFile(String),
+    GltfFile(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -276,6 +277,7 @@ impl SceneObject {
         self.mesh = match &self.source {
             MeshSource::Primitive(kind) => Some(build_primitive(*kind)),
             MeshSource::ObjFile(path) => load_obj_file(Path::new(path)).ok(),
+            MeshSource::GltfFile(path) => load_gltf_file(Path::new(path)).ok().map(|(m, _)| m),
         };
     }
 }
@@ -602,6 +604,85 @@ pub fn load_obj_file(path: &Path) -> Result<MeshData, String> {
 
     normalize_vertices(&mut vertices);
     Ok(MeshData { vertices, indices })
+}
+
+/// Loads a `.glb` or `.gltf` 3D model, flattens all mesh primitives, computes smooth normals
+/// when absent, normalizes bounds, and returns an optional base PBR color.
+pub fn load_gltf_file(path: &Path) -> Result<(MeshData, Option<[f32; 3]>), String> {
+    let (doc, buffers, _) =
+        gltf::import(path).map_err(|e| format!("Failed to import glTF/GLB: {e}"))?;
+
+    let mut vertices: Vec<OwpeVertex3D> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut first_color: Option<[f32; 3]> = None;
+
+    for mesh in doc.meshes() {
+        for prim in mesh.primitives() {
+            if first_color.is_none() {
+                let pbr = prim.material().pbr_metallic_roughness();
+                let c = pbr.base_color_factor();
+                first_color = Some([c[0], c[1], c[2]]);
+            }
+            let reader = prim.reader(|buf| buffers.get(buf.index()).map(|d| d.0.as_slice()));
+            let Some(pos_iter) = reader.read_positions() else {
+                continue;
+            };
+            let positions: Vec<[f32; 3]> = pos_iter.collect();
+            if positions.is_empty() {
+                continue;
+            }
+            let base_v = vertices.len() as u32;
+            let mut prim_indices: Vec<u32> = if let Some(ind_iter) = reader.read_indices() {
+                ind_iter.into_u32().collect()
+            } else {
+                (0..positions.len() as u32).collect()
+            };
+            if prim_indices.len() < 3 {
+                continue;
+            }
+            // Trim trailing incomplete triangle if any
+            let valid_len = (prim_indices.len() / 3) * 3;
+            prim_indices.truncate(valid_len);
+
+            let normals: Vec<[f32; 3]> = if let Some(nrm_iter) = reader.read_normals() {
+                nrm_iter.collect()
+            } else {
+                let mut acc = vec![Vec3::default(); positions.len()];
+                for tri in prim_indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 < positions.len() && i1 < positions.len() && i2 < positions.len() {
+                        let p0 = Vec3::new(positions[i0][0], positions[i0][1], positions[i0][2]);
+                        let p1 = Vec3::new(positions[i1][0], positions[i1][1], positions[i1][2]);
+                        let p2 = Vec3::new(positions[i2][0], positions[i2][1], positions[i2][2]);
+                        let n = p1.sub(p0).cross(p2.sub(p0));
+                        acc[i0] = acc[i0].add(n);
+                        acc[i1] = acc[i1].add(n);
+                        acc[i2] = acc[i2].add(n);
+                    }
+                }
+                acc.into_iter()
+                    .map(|v| {
+                        let nn = v.normalize();
+                        [nn.x, nn.y, nn.z]
+                    })
+                    .collect()
+            };
+
+            for (p, n) in positions.into_iter().zip(normals.into_iter()) {
+                vertices.push(OwpeVertex3D { pos: p, normal: n });
+            }
+            for idx in prim_indices {
+                indices.push(base_v + idx);
+            }
+        }
+    }
+
+    if vertices.is_empty() || indices.is_empty() {
+        return Err("glTF/GLB file contains no valid triangles.".into());
+    }
+
+    normalize_vertices(&mut vertices);
+    Ok((MeshData { vertices, indices }, first_color))
 }
 
 pub fn normalize_vertices(vertices: &mut [OwpeVertex3D]) {

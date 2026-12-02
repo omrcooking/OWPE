@@ -13,10 +13,12 @@ use eframe::egui::{
     ViewportCommand,
 };
 
-use exporter::{export_owpe_package, load_project, save_project, StudioProject};
+use exporter::{
+    export_owpe_package, load_project, save_project, send_to_owpe, ExportSceneStyle, StudioProject,
+};
 use mesh::{
-    build_primitive, default_object_color, load_obj_file, write_obj_to_path, MeshData, MeshSource,
-    PrimitiveKind, SceneObject, Transform3D,
+    build_primitive, default_object_color, load_gltf_file, load_obj_file, mat4_mul, mat4_translate,
+    write_obj_to_path, MeshData, MeshSource, PrimitiveKind, SceneObject, Transform3D,
 };
 use viewport::{
     make_viewport_callback, palette_colors, DrawItem, GlViewportRenderer, ViewportDrawParams,
@@ -59,6 +61,9 @@ struct StudioApp {
     bg_color: [f32; 3],
     rim_color: [f32; 3],
     rim_strength: f32,
+    spin_speed: f32,
+    bob_amp: f32,
+    audio_react: bool,
     show_grid: bool,
     wireframe: bool,
     turntable: bool,
@@ -110,6 +115,9 @@ impl StudioApp {
             bg_color: init_bg,
             rim_color: init_rim,
             rim_strength: 0.45,
+            spin_speed: 1.0,
+            bob_amp: 0.08,
+            audio_react: true,
             show_grid: true,
             wireframe: false,
             turntable: true,
@@ -141,17 +149,33 @@ impl StudioApp {
         self.status_msg = Some((format!("Added {}.", kind.label()), false));
     }
 
-    fn import_obj(&mut self) {
+    fn import_model(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Wavefront .OBJ Model")
-            .add_filter("Wavefront 3D Model", &["obj"])
+            .set_title("Import 3D Model (.obj / .glb / .gltf)")
+            .add_filter("3D Models (OBJ, glTF, GLB)", &["obj", "glb", "gltf"])
             .pick_file()
         else {
             return;
         };
 
-        match load_obj_file(&path) {
-            Ok(mesh) => {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let res: Result<(MeshData, Option<[f32; 3]>, MeshSource), String> =
+            if ext == "glb" || ext == "gltf" {
+                load_gltf_file(&path).map(|(m, c)| {
+                    (m, c, MeshSource::GltfFile(path.to_string_lossy().to_string()))
+                })
+            } else {
+                load_obj_file(&path).map(|m| {
+                    (m, None, MeshSource::ObjFile(path.to_string_lossy().to_string()))
+                })
+            };
+
+        match res {
+            Ok((mesh, maybe_col, source)) => {
                 let id = self.next_id;
                 self.next_id += 1;
                 let stem = path
@@ -163,9 +187,9 @@ impl StudioApp {
                 self.objects.push(SceneObject {
                     id,
                     name: stem.clone(),
-                    source: MeshSource::ObjFile(path.to_string_lossy().to_string()),
+                    source,
                     transform: Transform3D::default(),
-                    color: default_object_color(),
+                    color: maybe_col.unwrap_or_else(default_object_color),
                     visible: true,
                     mesh: Some(mesh),
                 });
@@ -175,6 +199,32 @@ impl StudioApp {
             Err(e) => {
                 self.status_msg = Some((e, true));
             }
+        }
+    }
+
+    fn current_export_style(&self) -> ExportSceneStyle {
+        let base_color = self
+            .selected_id
+            .and_then(|id| self.objects.iter().find(|o| o.id == id))
+            .or_else(|| self.objects.iter().find(|o| o.visible))
+            .map(|o| o.color)
+            .unwrap_or_else(default_object_color);
+        ExportSceneStyle {
+            bg_color: self.bg_color,
+            base_color,
+            rim_color: self.rim_color,
+            rim_strength: self.rim_strength,
+            spin_speed: self.spin_speed,
+            bob_amp: self.bob_amp,
+            audio_react: self.audio_react,
+        }
+    }
+
+    fn send_to_desktop(&mut self) {
+        let style = self.current_export_style();
+        match send_to_owpe(&self.title, &self.author, &self.objects, &style) {
+            Ok(msg) => self.status_msg = Some((msg, false)),
+            Err(e) => self.status_msg = Some((e, true)),
         }
     }
 
@@ -218,7 +268,8 @@ impl StudioApp {
             return;
         };
 
-        match export_owpe_package(&self.title, &self.author, &self.objects, &path) {
+        let style = self.current_export_style();
+        match export_owpe_package(&self.title, &self.author, &self.objects, &style, &path) {
             Ok(note) => {
                 self.status_msg = Some((format!("Exported {} — {note}", path.display()), false));
             }
@@ -265,6 +316,9 @@ impl StudioApp {
             bg_color: self.bg_color,
             rim_color: self.rim_color,
             rim_strength: self.rim_strength,
+            spin_speed: self.spin_speed,
+            bob_amp: self.bob_amp,
+            audio_react: self.audio_react,
             show_grid: self.show_grid,
             turntable: self.turntable,
             objects: self.objects.clone(),
@@ -292,6 +346,9 @@ impl StudioApp {
                 self.bg_color = proj.bg_color;
                 self.rim_color = proj.rim_color;
                 self.rim_strength = proj.rim_strength;
+                self.spin_speed = proj.spin_speed;
+                self.bob_amp = proj.bob_amp;
+                self.audio_react = proj.audio_react;
                 self.show_grid = proj.show_grid;
                 self.turntable = proj.turntable;
                 self.next_id = proj.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
@@ -355,8 +412,8 @@ impl StudioApp {
                     );
 
                     ui.add_space(18.0);
-                    if subtle_button(ui, "Import .OBJ").clicked() {
-                        self.import_obj();
+                    if subtle_button(ui, "Import 3D").clicked() {
+                        self.import_model();
                     }
                     if subtle_button(ui, "Open").clicked() {
                         self.open_scene();
@@ -365,6 +422,9 @@ impl StudioApp {
                         self.save_scene();
                     }
                     ui.add_space(6.0);
+                    if subtle_button(ui, "Send to OWPE").clicked() {
+                        self.send_to_desktop();
+                    }
                     if primary_button(ui, "Export .owpe").clicked() {
                         self.export_owpe();
                     }
@@ -675,11 +735,16 @@ impl StudioApp {
                     ui.add_space(10.0);
                     braun_slider(ui, "Rim Accent", &mut self.rim_strength, 0.0..=1.0);
                     ui.add_space(6.0);
+                    braun_slider(ui, "Spin Speed", &mut self.spin_speed, 0.0..=3.0);
+                    ui.add_space(6.0);
+                    braun_slider(ui, "Float Bob", &mut self.bob_amp, 0.0..=0.45);
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.show_grid, "Floor Grid");
                         ui.checkbox(&mut self.wireframe, "Wireframe");
                         ui.checkbox(&mut self.turntable, "Turntable");
                     });
+                    ui.checkbox(&mut self.audio_react, "Audio Reactive in OWPE");
 
                     ui.add_space(16.0);
                     ui.separator();
@@ -805,9 +870,14 @@ impl StudioApp {
 
                 let t = self.started_at.elapsed().as_secs_f32();
                 let effective_yaw = if self.turntable {
-                    self.cam_yaw + t * 0.28
+                    self.cam_yaw + t * 0.28 * self.spin_speed
                 } else {
                     self.cam_yaw
+                };
+                let bob_y = if self.bob_amp > 0.001 && self.turntable {
+                    (t * 1.8).sin() * self.bob_amp
+                } else {
+                    0.0
                 };
 
                 if let Some(renderer) = self.renderer.clone() {
@@ -818,7 +888,7 @@ impl StudioApp {
                         .filter_map(|o| {
                             o.mesh.as_ref().map(|m| DrawItem {
                                 object_id: o.id,
-                                model: o.transform.matrix(),
+                                model: mat4_mul(mat4_translate([0.0, bob_y, 0.0]), o.transform.matrix()),
                                 color: o.color,
                                 selected: self.selected_id == Some(o.id),
                                 mesh: Arc::new(m.clone()),

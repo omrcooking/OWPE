@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -14,6 +15,23 @@ fn default_bg_color() -> [f32; 3] {
 fn default_rim_color() -> [f32; 3] {
     [0.85, 0.26, 0.15]
 }
+fn default_spin_speed() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportSceneStyle {
+    pub bg_color: [f32; 3],
+    pub base_color: [f32; 3],
+    pub rim_color: [f32; 3],
+    pub rim_strength: f32,
+    pub spin_speed: f32,
+    pub bob_amp: f32,
+    pub audio_react: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudioProject {
@@ -25,6 +43,12 @@ pub struct StudioProject {
     #[serde(default = "default_rim_color")]
     pub rim_color: [f32; 3],
     pub rim_strength: f32,
+    #[serde(default = "default_spin_speed")]
+    pub spin_speed: f32,
+    #[serde(default)]
+    pub bob_amp: f32,
+    #[serde(default = "default_true")]
+    pub audio_react: bool,
     pub show_grid: bool,
     pub turntable: bool,
     pub objects: Vec<SceneObject>,
@@ -46,31 +70,35 @@ pub fn load_project(path: &Path) -> Result<StudioProject, String> {
     Ok(proj)
 }
 
-fn find_owpe_3d_dll() -> Option<PathBuf> {
+fn find_sibling_file(filename: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("owpe_3d.dll"));
-            candidates.push(dir.join("deps").join("owpe_3d.dll"));
+            candidates.push(dir.join(filename));
+            candidates.push(dir.join("deps").join(filename));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("target").join("release").join("owpe_3d.dll"));
-        candidates.push(cwd.join("target").join("debug").join("owpe_3d.dll"));
-        candidates.push(cwd.join("owpe_3d.dll"));
+        candidates.push(cwd.join("target").join("release").join(filename));
+        candidates.push(cwd.join("target").join("debug").join(filename));
+        candidates.push(cwd.join(filename));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Exports the current 3D scene as an `.owpe` live wallpaper package ready for OWPE.
+/// Exports the current 3D scene as an `.owpe` live wallpaper package ready for OWPE,
+/// including `Content/scene.obj`, `Content/scene.json` (colors & animation), and `Content/owpe_3d.dll`.
 pub fn export_owpe_package(
     title: &str,
     author: &str,
     objects: &[SceneObject],
+    style: &ExportSceneStyle,
     output_path: &Path,
 ) -> Result<String, String> {
     let obj_source = bake_scene_to_obj(objects)?;
-    let dll_path = find_owpe_3d_dll();
+    let style_json = serde_json::to_string_pretty(style)
+        .map_err(|e| format!("Failed to serialize scene style: {e}"))?;
+    let dll_path = find_sibling_file("owpe_3d.dll");
 
     let clean_title = if title.trim().is_empty() {
         "Untitled 3D Scene"
@@ -93,6 +121,10 @@ pub fn export_owpe_package(
         "studio.{}",
         if slug.is_empty() { "scene" } else { &slug }
     );
+
+    if let Some(parent) = output_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
 
     let file = File::create(output_path)
         .map_err(|e| format!("Could not create .owpe archive: {e}"))?;
@@ -135,6 +167,11 @@ pub fn export_owpe_package(
     zip.write_all(obj_source.as_bytes())
         .map_err(|e| format!("ZIP write error (scene.obj): {e}"))?;
 
+    zip.start_file("Content/scene.json", opts)
+        .map_err(|e| format!("ZIP write error (scene.json): {e}"))?;
+    zip.write_all(style_json.as_bytes())
+        .map_err(|e| format!("ZIP write error (scene.json): {e}"))?;
+
     let note = if let Some(dll) = dll_path {
         let bytes = fs::read(&dll)
             .map_err(|e| format!("Failed to read owpe_3d.dll ({}): {e}", dll.display()))?;
@@ -142,13 +179,54 @@ pub fn export_owpe_package(
             .map_err(|e| format!("ZIP write error (owpe_3d.dll): {e}"))?;
         zip.write_all(&bytes)
             .map_err(|e| format!("ZIP write error (owpe_3d.dll): {e}"))?;
-        "Packaged with owpe_3d.dll + Content/scene.obj — ready to import directly into OWPE."
+        "Packaged with owpe_3d.dll + scene.obj + scene.json."
     } else {
-        "Packaged Content/scene.obj (owpe_3d.dll not found next to executable)."
+        "Packaged scene.obj + scene.json (owpe_3d.dll not found next to executable)."
     };
 
     zip.finish()
         .map_err(|e| format!("Failed to finalize .owpe archive: {e}"))?;
 
     Ok(note.to_string())
+}
+
+/// Exports the current scene into `%APPDATA%/OWPE/studio_exports/` and launches OWPE if found.
+pub fn send_to_owpe(
+    title: &str,
+    author: &str,
+    objects: &[SceneObject],
+    style: &ExportSceneStyle,
+) -> Result<String, String> {
+    let base = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("OWPE")
+        .join("studio_exports");
+    fs::create_dir_all(&base).map_err(|e| format!("Failed to create export folder: {e}"))?;
+
+    let slug: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let filename = format!(
+        "{}.owpe",
+        if slug.is_empty() { "studio_scene" } else { &slug }
+    );
+    let out_path = base.join(&filename);
+    export_owpe_package(title, author, objects, style, &out_path)?;
+
+    if let Some(owpe_exe) = find_sibling_file("owpe.exe") {
+        let _ = Command::new(&owpe_exe).spawn();
+        Ok(format!(
+            "Exported to {} and opened OWPE (import via Addons).",
+            out_path.display()
+        ))
+    } else {
+        Ok(format!(
+            "Exported to {} — import it in OWPE under Addons.",
+            out_path.display()
+        ))
+    }
 }

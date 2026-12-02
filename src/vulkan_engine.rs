@@ -24,7 +24,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
     as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
-    mat4_transpose, palette_3d_colors, shader_index, AddonRuntimeSpec, Scene3DCb, WorkerMsg,
+    mat4_transpose, resolve_3d_scene_colors, shader_index, AddonRuntimeSpec, Scene3DCb, VideoPipe,
+    WorkerMsg,
 };
 use crate::osavm::{NativeDllAddon, OwpeSecureVm};
 use crate::win32;
@@ -195,6 +196,81 @@ void main() {
     }
 
     fragColor = vec4(col, 1.0);
+}
+"#;
+
+const VK_FS_MEDIA: &str = r#"#version 450
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(push_constant) uniform FrameParams {
+    float u_time;
+    float u_width;
+    float u_height;
+    float u_speed;
+    float u_density;
+    uint  u_palette;
+    uint  u_shader;
+    uint  u_media_w;
+    uint  u_media_h;
+    uint  u_fit;
+    float u_addon0;
+    float u_addon1;
+    float u_addon2;
+    float u_addon3;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer MediaPixels {
+    uint pixels[];
+} media;
+
+vec4 unpack_rgba(uint packed) {
+    return vec4(
+        float(packed & 255u) / 255.0,
+        float((packed >> 8u) & 255u) / 255.0,
+        float((packed >> 16u) & 255u) / 255.0,
+        1.0
+    );
+}
+
+void main() {
+    if (pc.u_media_w == 0u || pc.u_media_h == 0u) {
+        fragColor = vec4(0.086, 0.086, 0.078, 1.0);
+        return;
+    }
+    vec2 uv = v_uv;
+    float win_ar = pc.u_width / max(pc.u_height, 1.0);
+    float med_ar = float(pc.u_media_w) / max(float(pc.u_media_h), 1.0);
+
+    if (pc.u_fit == 0u) {
+        // Cover
+        if (win_ar > med_ar) {
+            float sc = med_ar / win_ar;
+            uv.y = (uv.y - 0.5) * sc + 0.5;
+        } else {
+            float sc = win_ar / med_ar;
+            uv.x = (uv.x - 0.5) * sc + 0.5;
+        }
+    } else if (pc.u_fit == 1u) {
+        // Contain
+        if (win_ar > med_ar) {
+            float sc = win_ar / med_ar;
+            uv.x = (uv.x - 0.5) * sc + 0.5;
+        } else {
+            float sc = med_ar / win_ar;
+            uv.y = (uv.y - 0.5) * sc + 0.5;
+        }
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            fragColor = vec4(0.086, 0.086, 0.078, 1.0);
+            return;
+        }
+    }
+
+    uv = clamp(uv, vec2(0.0), vec2(0.999999));
+    uint px = min(uint(uv.x * float(pc.u_media_w)), pc.u_media_w - 1u);
+    uint py = min(uint(uv.y * float(pc.u_media_h)), pc.u_media_h - 1u);
+    uint idx = py * pc.u_media_w + px;
+    fragColor = unpack_rgba(media.pixels[idx]);
 }
 "#;
 
@@ -547,17 +623,71 @@ pub fn run_vulkan_worker(
         )
         .map_err(|e| format!("GraphicsPipeline(3D) failed: {e}"))?;
 
+        let dsl_media = DescriptorSetLayout::new(
+            &device,
+            &[DescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: DescriptorType::StorageBuffer,
+                descriptor_count: 1,
+                stage_flags: ShaderStageFlags::FRAGMENT,
+            }],
+        )
+        .map_err(|e| format!("DescriptorSetLayout(Media) failed: {e}"))?;
+        let layout_media = PipelineLayout::new(
+            &device,
+            &[&dsl_media],
+            &[PushConstantRange {
+                stages: ShaderStageFlags::FRAGMENT,
+                offset: 0,
+                size: 56,
+            }],
+        )
+        .map_err(|e| format!("PipelineLayout(Media) failed: {e}"))?;
+        let fs_media_mod = make_shader_module(&device, VK_FS_MEDIA, SpirvStage::Fragment)?;
+        let pipe_media = GraphicsPipeline::new(
+            &device,
+            &GraphicsPipelineDesc {
+                vertex_shader: &vs_full,
+                vertex_entry: "main",
+                fragment_shader: Some(&fs_media_mod),
+                fragment_entry: "main",
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                topology: PrimitiveTopology::TriangleList,
+                polygon_mode: PolygonMode::Fill,
+                cull_mode: CullModeFlags::NONE,
+                front_face: FrontFace::CounterClockwise,
+                samples: SampleCountFlags::TYPE_1,
+                depth_test: false,
+                depth_write: false,
+                depth_compare_op: CompareOp::Less,
+                color_blend_attachments: &blend,
+                layout: &layout_media,
+                render_pass: &render_pass,
+                subpass: 0,
+            },
+        )
+        .map_err(|e| format!("GraphicsPipeline(Media) failed: {e}"))?;
+
         let ubo_desc = BufferDesc::uniform(256);
         let ubo_mesh = Buffer::new(&device, &ubo_desc).map_err(|e| format!("UBO(mesh) failed: {e}"))?;
         let ubo_floor = Buffer::new(&device, &ubo_desc).map_err(|e| format!("UBO(floor) failed: {e}"))?;
+        let dummy_media_buf = Buffer::new(&device, &BufferDesc::storage_host_visible(16))
+            .map_err(|e| format!("dummy_media_buf failed: {e}"))?;
 
         let mut desc_pool = DescriptorPool::new(
             &device,
-            2,
-            &[DescriptorPoolSize {
-                descriptor_type: DescriptorType::UniformBuffer,
-                count: 2,
-            }],
+            3,
+            &[
+                DescriptorPoolSize {
+                    descriptor_type: DescriptorType::UniformBuffer,
+                    count: 2,
+                },
+                DescriptorPoolSize {
+                    descriptor_type: DescriptorType::StorageBuffer,
+                    count: 1,
+                },
+            ],
             DescriptorPoolCreateFlags::EMPTY,
         )
         .map_err(|e| format!("DescriptorPool failed: {e}"))?;
@@ -567,12 +697,18 @@ pub fn run_vulkan_worker(
         let mut ds_floor = desc_pool
             .allocate(&dsl_3d)
             .map_err(|e| format!("DescriptorSet(floor) failed: {e}"))?;
+        let mut ds_media = desc_pool
+            .allocate(&dsl_media)
+            .map_err(|e| format!("DescriptorSet(media) failed: {e}"))?;
         ds_mesh
             .write_buffer(0, DescriptorType::UniformBuffer, &ubo_mesh, 0, 256)
             .map_err(|e| format!("write_buffer(mesh) failed: {e}"))?;
         ds_floor
             .write_buffer(0, DescriptorType::UniformBuffer, &ubo_floor, 0, 256)
             .map_err(|e| format!("write_buffer(floor) failed: {e}"))?;
+        ds_media
+            .write_buffer(0, DescriptorType::StorageBuffer, &dummy_media_buf, 0, 16)
+            .map_err(|e| format!("write_buffer(media) failed: {e}"))?;
 
         let floor_verts: [OwpeVertex3D; 4] = [
             OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
@@ -633,11 +769,16 @@ pub fn run_vulkan_worker(
             dsl_3d,
             layout_3d,
             pipe_3d,
+            dsl_media,
+            layout_media,
+            pipe_media,
             ubo_mesh,
             ubo_floor,
+            dummy_media_buf,
             desc_pool,
             ds_mesh,
             ds_floor,
+            ds_media,
             floor_vb,
             floor_ib,
             cmd_pool,
@@ -665,11 +806,16 @@ pub fn run_vulkan_worker(
         _dsl_3d,
         layout_3d,
         pipe_3d,
+        _dsl_media,
+        layout_media,
+        pipe_media,
         ubo_mesh,
         ubo_floor,
+        dummy_media_buf,
         _desc_pool,
         ds_mesh,
         ds_floor,
+        mut ds_media,
         floor_vb,
         floor_ib,
         _cmd_pool,
@@ -692,6 +838,9 @@ pub fn run_vulkan_worker(
     let mut addon_pipe: Option<GraphicsPipeline> = None;
     let mut addon_vm: Option<OwpeSecureVm> = None;
     let mut addon_dll: Option<NativeDllAddon> = None;
+    let mut video_pipe: Option<VideoPipe> = None;
+    let mut media_buf: Option<Buffer> = None;
+    let mut media_dims: (u32, u32) = (0, 0);
     let mut gpu_vb: Option<Buffer> = None;
     let mut gpu_ib: Option<Buffer> = None;
     let mut gpu_index_count: u32 = 0;
@@ -752,6 +901,10 @@ pub fn run_vulkan_worker(
             addon_pipe = None;
             addon_vm = None;
             addon_dll = None;
+            video_pipe = None;
+            media_buf = None;
+            media_dims = (0, 0);
+            let _ = ds_media.write_buffer(0, DescriptorType::StorageBuffer, &dummy_media_buf, 0, 16);
             gpu_vb = None;
             gpu_ib = None;
             gpu_index_count = 0;
@@ -759,7 +912,51 @@ pub fn run_vulkan_worker(
             addon_uniforms = [0.0; 4];
             needs_static_redraw = true;
 
-            if item.kind == WallpaperKind::Addon {
+            if item.kind == WallpaperKind::Image {
+                if let Ok(img) = image::open(&item.source) {
+                    let rgba = img.to_rgba8();
+                    let (iw, ih) = rgba.dimensions();
+                    let bytes = rgba.into_raw();
+                    if let Ok(buf) = Buffer::new(
+                        &device,
+                        &BufferDesc::storage_host_visible(bytes.len() as u64),
+                    ) {
+                        if buf.write_bytes(0, &bytes).is_ok()
+                            && ds_media
+                                .write_buffer(
+                                    0,
+                                    DescriptorType::StorageBuffer,
+                                    &buf,
+                                    0,
+                                    bytes.len() as u64,
+                                )
+                                .is_ok()
+                        {
+                            media_buf = Some(buf);
+                            media_dims = (iw, ih);
+                        }
+                    }
+                }
+            } else if item.kind == WallpaperKind::Video {
+                let target_w = w_u32.min(1920);
+                let target_h = h_u32.min(1080);
+                if let Ok(mut vp) = VideoPipe::spawn(&item.source, target_w, target_h, fps) {
+                    let _ = vp.read_next_frame();
+                    let byte_len = vp.frame_buf.len() as u64;
+                    if let Ok(buf) = Buffer::new(&device, &BufferDesc::storage_host_visible(byte_len))
+                    {
+                        if buf.write_bytes(0, &vp.frame_buf).is_ok()
+                            && ds_media
+                                .write_buffer(0, DescriptorType::StorageBuffer, &buf, 0, byte_len)
+                                .is_ok()
+                        {
+                            media_dims = (vp.width, vp.height);
+                            media_buf = Some(buf);
+                            video_pipe = Some(vp);
+                        }
+                    }
+                }
+            } else if item.kind == WallpaperKind::Addon {
                 if let Some(spec) = addon_spec.as_ref() {
                     if let Some(dp) = spec.dll_path.as_deref() {
                         if let Ok(dll) = NativeDllAddon::load(dp) {
@@ -918,16 +1115,35 @@ pub fn run_vulkan_worker(
                 let proj = mat4_perspective_rh(45.0_f32.to_radians(), aspect, 0.1, 80.0);
                 let view_m = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
                 let vp_m = mat4_mul(proj, view_m);
-                let model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw));
+                let (bg_rgb, base_rgb, rim_rgb, spin_mul, bob_amp, audio_ok) =
+                    resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+                let (audio_lvl, audio_bass) = if audio_ok {
+                    crate::audio::current_level()
+                } else {
+                    (0.0, 0.0)
+                };
+                let pulse_scale = 1.0 + audio_bass * 0.14;
+                let bob_y = if bob_amp > 0.001 {
+                    (sim_time * 1.8).sin() * bob_amp
+                } else {
+                    0.0
+                };
+                let mut model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw * spin_mul));
+                for r in 0..3 {
+                    for c in 0..3 {
+                        model_mesh[r][c] *= pulse_scale;
+                    }
+                }
+                model_mesh[1][3] += bob_y;
                 let model_floor = mat4_rot_y(yaw * 0.25);
-                let (bg_rgb, base_rgb, rim_rgb) = palette_3d_colors(params.palette_index());
+                let rim_boost = (params.density + audio_lvl * 0.65).clamp(0.0, 1.5);
 
                 let mesh_cb = Scene3DCb {
                     mvp: mat4_transpose(mat4_mul(vp_m, model_mesh)),
                     model: mat4_transpose(model_mesh),
                     cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], sim_time],
                     base_col: [base_rgb[0], base_rgb[1], base_rgb[2], 0.0],
-                    rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], params.density],
+                    rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], rim_boost],
                     bg_col: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0],
                     pad0: [0.0; 4],
                     pad1: [0.0; 4],
@@ -952,6 +1168,14 @@ pub fn run_vulkan_worker(
             }
         }
 
+        if item.kind == WallpaperKind::Video && !paused {
+            if let (Some(vp), Some(buf)) = (video_pipe.as_mut(), media_buf.as_ref()) {
+                if vp.read_next_frame() {
+                    let _ = buf.write_bytes(0, &vp.frame_buf);
+                }
+            }
+        }
+
         let draw_res = (|| -> siftvulkan::Result<()> {
             fence.wait(u64::MAX)?;
             fence.reset()?;
@@ -961,7 +1185,8 @@ pub fn run_vulkan_worker(
             cmd_buf.reset()?;
             {
                 let mut rec = cmd_buf.begin(CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-                let (bg_rgb, _, _) = palette_3d_colors(params.palette_index());
+                let (bg_rgb, _, _, _, _, _) =
+                    resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
                 let clear_color = if render_gpu_3d {
                     ClearValue::ColorFloat([bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0])
                 } else {
@@ -1007,6 +1232,40 @@ pub fn run_vulkan_worker(
                         rec.bind_index_buffer(ib, 0, IndexType::Uint32)?;
                         rec.draw_indexed(gpu_index_count, 1, 0, 0, 0)?;
                     }
+                } else if matches!(item.kind, WallpaperKind::Image | WallpaperKind::Video)
+                    && media_buf.is_some()
+                {
+                    rec.bind_graphics_pipeline(&pipe_media);
+                    rec.bind_descriptor_sets(
+                        PipelineBindPoint::Graphics,
+                        &layout_media,
+                        0,
+                        &[&ds_media],
+                        &[],
+                    )?;
+                    let pc_words: [u32; 14] = [
+                        sim_time.to_bits(),
+                        (w_u32 as f32).to_bits(),
+                        (h_u32 as f32).to_bits(),
+                        params.speed.to_bits(),
+                        params.density.to_bits(),
+                        params.palette_index(),
+                        0,
+                        media_dims.0,
+                        media_dims.1,
+                        params.fit.as_u32(),
+                        0,
+                        0,
+                        0,
+                        0,
+                    ];
+                    rec.push_constants(
+                        &layout_media,
+                        ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_byte_slice(&pc_words),
+                    )?;
+                    rec.draw(3, 1, 0, 0)?;
                 } else {
                     let active = addon_pipe.as_ref().unwrap_or(&pipe_2d);
                     rec.bind_graphics_pipeline(active);
@@ -1080,6 +1339,7 @@ mod tests {
         for (name, src, stage) in [
             ("VK_VS_FULLSCREEN", VK_VS_FULLSCREEN, SpirvStage::Vertex),
             ("VK_FS_SHADER", VK_FS_SHADER, SpirvStage::Fragment),
+            ("VK_FS_MEDIA", VK_FS_MEDIA, SpirvStage::Fragment),
             ("VK_VS_3D", VK_VS_3D, SpirvStage::Vertex),
             ("VK_FS_3D", VK_FS_3D, SpirvStage::Fragment),
         ] {

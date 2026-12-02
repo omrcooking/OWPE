@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod dx11_engine;
 mod dx12_engine;
@@ -287,6 +288,8 @@ impl OwpeApp {
         configure_theme(&cc.egui_ctx);
 
         let state = AppState::load();
+        audio::set_enabled(state.settings.audio_reactive);
+        audio::start_audio_monitor();
         let engine = Arc::new(Mutex::new(Dx12Engine::new()));
         let global_paused = Arc::new(AtomicBool::new(false));
         let auto_paused = Arc::new(AtomicBool::new(false));
@@ -2004,6 +2007,20 @@ impl eframe::App for OwpeApp {
                             }
                         }
                         ui.add_space(3.0);
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut self.state.settings.audio_reactive,
+                            RichText::new("Audio Reactive (System Audio Loopback)").size(12.5),
+                        )
+                        .changed()
+                    {
+                        audio::set_enabled(self.state.settings.audio_reactive);
+                        let _ = self.state.save();
                     }
 
                     ui.add_space(14.0);

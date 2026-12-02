@@ -158,6 +158,8 @@ pub struct EngineSettings {
     pub addons_risk_accepted: bool,
     #[serde(default)]
     pub graphics_api: GraphicsApi,
+    #[serde(default = "default_true")]
+    pub audio_reactive: bool,
 }
 
 fn default_true() -> bool {
@@ -177,6 +179,7 @@ impl Default for EngineSettings {
             addons_enabled: false,
             addons_risk_accepted: false,
             graphics_api: GraphicsApi::Dx12,
+            audio_reactive: true,
         }
     }
 }

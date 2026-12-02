@@ -121,6 +121,59 @@ pub(crate) fn mat4_look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> 
     ]
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct SceneStyle {
+    pub bg_color: [f32; 3],
+    pub base_color: [f32; 3],
+    pub rim_color: [f32; 3],
+    #[allow(dead_code)]
+    #[serde(default = "default_rim")]
+    pub rim_strength: f32,
+    #[serde(default = "default_spin")]
+    pub spin_speed: f32,
+    #[serde(default)]
+    pub bob_amp: f32,
+    #[serde(default = "default_true_b")]
+    pub audio_react: bool,
+}
+
+fn default_rim() -> f32 {
+    0.45
+}
+fn default_spin() -> f32 {
+    1.0
+}
+fn default_true_b() -> bool {
+    true
+}
+
+pub(crate) fn load_scene_style(asset_path: &str) -> Option<SceneStyle> {
+    if asset_path.is_empty() {
+        return None;
+    }
+    let style_path = std::path::Path::new(asset_path).with_file_name("scene.json");
+    let raw = std::fs::read_to_string(style_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub(crate) fn resolve_3d_scene_colors(
+    palette_idx: u32,
+    asset_path: &str,
+) -> ([f32; 3], [f32; 3], [f32; 3], f32, f32, bool) {
+    if let Some(st) = load_scene_style(asset_path) {
+        return (
+            st.bg_color,
+            st.base_color,
+            st.rim_color,
+            st.spin_speed,
+            st.bob_amp,
+            st.audio_react,
+        );
+    }
+    let (bg, base, rim) = palette_3d_colors(palette_idx);
+    (bg, base, rim, 1.0, 0.0, true)
+}
+
 pub(crate) fn palette_3d_colors(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     match idx {
         1 => (
@@ -895,21 +948,42 @@ fn run_dx12_worker(
                     let view_m = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
                     let vp = mat4_mul(proj, view_m);
 
-                    let model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw));
-                    let mvp_mesh = mat4_mul(vp, model_mesh);
-
                     let model_floor = mat4_rot_y(yaw * 0.25);
                     let mvp_floor = mat4_mul(vp, model_floor);
 
-                    let (bg_rgb, base_rgb, rim_rgb) = palette_3d_colors(params.palette_index());
+                    let (bg_rgb, base_rgb, rim_rgb, spin_mul, bob_amp, audio_ok) =
+                        resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+                    let (audio_lvl, audio_bass) = if audio_ok {
+                        crate::audio::current_level()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let pulse_scale = 1.0 + audio_bass * 0.14;
+                    let bob_y = if bob_amp > 0.001 {
+                        (sim_time * 1.8).sin() * bob_amp
+                    } else {
+                        0.0
+                    };
+                    let mut model_mesh = mat4_mul(
+                        mat4_rot_x(pitch),
+                        mat4_rot_y(yaw * spin_mul),
+                    );
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            model_mesh[r][c] *= pulse_scale;
+                        }
+                    }
+                    model_mesh[1][3] += bob_y;
+                    let mvp_mesh = mat4_mul(vp, model_mesh);
                     let contour_sheen = ((params.density - 0.75) / 0.25).clamp(0.0, 1.0);
+                    let rim_boost = (params.density + audio_lvl * 0.65).clamp(0.0, 1.5);
 
                     let mesh_cb_data = Scene3DCb {
                         mvp: mat4_transpose(mvp_mesh),
                         model: mat4_transpose(model_mesh),
                         cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], sim_time],
                         base_col: [base_rgb[0], base_rgb[1], base_rgb[2], contour_sheen],
-                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], params.density],
+                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], rim_boost],
                         bg_col: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0],
                         pad0: [0.0; 4],
                         pad1: [0.0; 4],
@@ -981,7 +1055,8 @@ fn run_dx12_worker(
             WallpaperKind::Shader => &shader_pso,
         };
 
-        let (bg_3d, _, _) = palette_3d_colors(params.palette_index());
+        let (bg_3d, _, _, _, _, _) =
+            resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
         let clear_3d = ClearColor::new(bg_3d[0], bg_3d[1], bg_3d[2], 1.0).ok();
 
         let render_ok = (|| -> siftx12::Result<()> {

@@ -16,8 +16,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, Lo
 
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
-    mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y, palette_3d_colors,
-    shader_index, AddonRuntimeSpec, VideoPipe, WorkerMsg,
+    mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
+    resolve_3d_scene_colors, shader_index, AddonRuntimeSpec, VideoPipe, WorkerMsg,
 };
 use crate::osavm::{NativeDllAddon, OwpeSecureVm};
 use crate::win32;
@@ -721,7 +721,13 @@ pub fn run_gl_worker(
         unsafe {
             gl.viewport(0, 0, w_u32 as i32, h_u32 as i32);
             if render_3d {
-                let (bg_rgb, base_rgb, rim_rgb) = palette_3d_colors(params.palette_index());
+                let (bg_rgb, base_rgb, rim_rgb, _, _, audio_ok) =
+                    resolve_3d_scene_colors(params.palette_index(), &params.asset_path);
+                let (audio_lvl, _) = if audio_ok {
+                    crate::audio::current_level()
+                } else {
+                    (0.0, 0.0)
+                };
                 gl.enable(glow::DEPTH_TEST);
                 gl.clear_color(bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
@@ -736,7 +742,13 @@ pub fn run_gl_worker(
 
                 gl.uniform_4_f32(loc_cam.as_ref(), cam_pos[0], cam_pos[1], cam_pos[2], sim_time);
                 gl.uniform_4_f32(loc_base.as_ref(), base_rgb[0], base_rgb[1], base_rgb[2], 0.0);
-                gl.uniform_4_f32(loc_rim.as_ref(), rim_rgb[0], rim_rgb[1], rim_rgb[2], params.density);
+                gl.uniform_4_f32(
+                    loc_rim.as_ref(),
+                    rim_rgb[0],
+                    rim_rgb[1],
+                    rim_rgb[2],
+                    (params.density + audio_lvl * 0.65).clamp(0.0, 1.5),
+                );
 
                 // Floor
                 gl.uniform_4_f32(loc_bg.as_ref(), bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);

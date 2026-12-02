@@ -1,31 +1,58 @@
+<p align="center">
+  <img src="assets/owpe.png" width="96" alt="OWPE Icon" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="assets/owpe-studio.png" width="96" alt="OWPE Studio Icon" />
+</p>
+
 # OWPE — Open Wallpaper Engine
 
-A lightweight, native Windows live wallpaper engine written in Rust, powered by [`siftx12`](https://github.com/omrcooking/siftx12) (DirectX 12) with zero Chromium/WebView2 runtime overhead.
+Native Windows live wallpaper engine and standalone 3D scene studio written in Rust. Zero WebView2, zero Electron — renders directly onto the Windows `WorkerW` desktop layer across **DirectX 12**, **Vulkan**, **DirectX 11**, and **OpenGL**.
 
-## Features
+## Highlights
 
-- **Native DirectX 12 Desktop Rendering (`siftx12`):** Renders directly into Windows' `WorkerW` desktop layer behind desktop icons using triple-buffered `DXGI_SWAP_EFFECT_FLIP_DISCARD` swap chains and VSync.
-- **6 Built-in Procedural HLSL Shaders:** *Topographic Field 04*, *Architectural Sun Study*, *Braun CRT Oscilloscope*, *Rain on Drafting Glass*, *Celestial Vernier Orrery*, and *Swiss Vector Field* — with live speed, density, color palette, and FPS cap controls.
-- **Local Image & Video Wallpapers:** Supports PNG, JPG, WebP, GIF, BMP, and local video files (`.mp4`, `.webm`, `.mov`, `.mkv` via FFmpeg pipe to DX12 SRV) with Cover / Contain / Stretch scaling.
-- **Multi-Monitor & Span Support:** Proportional physical monitor layout stage, per-monitor wallpaper assignment, or single canvas spanned across all displays.
-- **System Tray & Auto-Pause:** Minimizes cleanly to the Windows system tray with 0% UI CPU usage, automatically pauses GPU rendering during fullscreen games/videos, and supports launching minimized with Windows.
+- **4 Native GPU Backends** (selectable live from Settings):
+  - **DirectX 12 (Default)** powered by [`siftx12`](https://github.com/omrcooking/siftx12)
+  - **Vulkan (High Performance)** powered by [`siftvulkan`](https://github.com/omrcooking/siftvulkan) with pure-Rust SPIR-V compilation via `naga`
+  - **DirectX 11** and **OpenGL 3.3** legacy fallbacks
+- **OWSL (`owpe-sl`) Cross-API Shader Language**: Write one `.owsl` shader and compile it automatically to HLSL SM 5.0 (DX12/DX11), GLSL 330 (OpenGL), and Vulkan GLSL 450 / SPIR-V (Vulkan).
+- **Hardware 3D Wallpapers & Standalone OWPE Studio (`owpe-studio.exe`)**:
+  - Compose multi-object 3D scenes with parametric primitives or import **Wavefront `.obj`** and **glTF / `.glb`** models.
+  - Customize per-object base color, stage background color, rim light color, spin speed, float bob, and audio reactivity.
+  - Export directly to ready-to-run **`.owpe`** packages (`Content.toml` + `Content/scene.obj` + `Content/scene.json` + `Content/owpe_3d.dll`).
+- **WASAPI Audio Reactive**: Lightweight background Windows audio loopback listener drives real-time bass/level response in 3D scenes (toggleable in Settings).
+- **Sandboxed `.owpe` Addon System & Rust SDK (`owpe-sdk`)**:
+  - Disabled by default with explicit security consent, ZIP-slip / ZIP-bomb protection, sandboxed Rhai scripting, and native `.dll` 2D/3D plugin ABI.
+- **Desktop Ergonomics**: Multi-monitor targeting & span mode, fullscreen auto-pause (without pausing on empty desktop), system tray with near-zero idle CPU when hidden, and Windows startup toggle.
 
-## Build
+## Workspace Layout
 
-Requires Windows 10/11 and Rust (MSVC toolchain).
+| Path | Description |
+| --- | --- |
+| `src/` | Main `owpe.exe` engine & Studio UI (DX12, Vulkan, DX11, OpenGL, WASAPI audio, OSAVM) |
+| `crates/owpe-studio/` | Standalone `owpe-studio.exe` 3D scene authoring & `.owpe` exporter |
+| `owpe-sl/` | OWSL cross-API shader compiler (HLSL SM 5.0, GLSL 330, GLSL 450 + SPIR-V) |
+| `owpe-sdk/` | Public Rust SDK for authoring native 2D & GPU 3D `.dll` addons |
+| `addons/owpe_3d/` | Official OWPE 3D GPU addon (`owpe_3d.dll` -> `examples/owpe_3d.owpe`) |
+| `assets/` | Vector SVG, PNG, and multi-size Windows ICO icons for OWPE & OWPE Studio |
+| `scripts/package-release.ps1` | Builds and packages `dist/OWPE-v0.1.0-win64.zip` |
+
+## Building
 
 ```powershell
-cargo build --release
-.\target\release\owpe.exe
+cargo build --workspace --release
 ```
 
-> Note: On the `native-dx12` branch, `Cargo.toml` references local `../siftx12` (`0.2.1`). You can also switch it to `siftx12 = "0.2"` from crates.io.
+Outputs:
+- `target\release\owpe.exe` — Main live wallpaper engine
+- `target\release\owpe-studio.exe` — Standalone 3D wallpaper studio
+- `target\release\owpe_3d.dll` — Official 3D GPU addon runtime
 
-## Branches
+To bundle a portable Windows release ZIP:
 
-- `native-dx12` — Native DirectX 12 (`siftx12`) + native Rust UI (zero WebView2).
-- `main` — Initial WebView2 prototype.
+```powershell
+.\scripts\package-release.ps1
+```
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).
