@@ -1,3 +1,4 @@
+use crate::osavm::InstalledAddon;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -9,6 +10,7 @@ pub enum WallpaperKind {
     Shader,
     Video,
     Image,
+    Addon,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub struct WallpaperParams {
     pub speed: f32,
     #[serde(default = "default_density")]
     pub density: f32,
+    #[serde(default = "default_custom")]
+    pub custom: f32,
     #[serde(default)]
     pub fit: FitMode,
     #[serde(default = "default_palette")]
@@ -53,6 +57,9 @@ fn default_speed() -> f32 {
 fn default_density() -> f32 {
     0.6
 }
+fn default_custom() -> f32 {
+    0.5
+}
 fn default_palette() -> String {
     "charcoal".to_string()
 }
@@ -62,6 +69,7 @@ impl Default for WallpaperParams {
         Self {
             speed: 1.0,
             density: 0.6,
+            custom: 0.5,
             fit: FitMode::Cover,
             palette: "charcoal".to_string(),
         }
@@ -114,6 +122,11 @@ pub struct EngineSettings {
     pub target_fps: u32,
     #[serde(default)]
     pub span_all_monitors: bool,
+    /// Addons are strictly OFF by default until the user explicitly accepts security risks.
+    #[serde(default)]
+    pub addons_enabled: bool,
+    #[serde(default)]
+    pub addons_risk_accepted: bool,
 }
 
 fn default_true() -> bool {
@@ -130,6 +143,8 @@ impl Default for EngineSettings {
             minimize_to_tray: true,
             target_fps: 60,
             span_all_monitors: false,
+            addons_enabled: false,
+            addons_risk_accepted: false,
         }
     }
 }
@@ -140,6 +155,8 @@ pub struct AppState {
     pub assignments: HashMap<String, MonitorAssignment>,
     #[serde(default)]
     pub settings: EngineSettings,
+    #[serde(default)]
+    pub addons: Vec<InstalledAddon>,
 }
 
 impl AppState {
@@ -157,6 +174,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 0.75,
                     density: 0.65,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "charcoal".into(),
                 },
@@ -173,6 +191,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 0.55,
                     density: 0.55,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "paper".into(),
                 },
@@ -189,6 +208,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 1.0,
                     density: 0.7,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "amber".into(),
                 },
@@ -205,6 +225,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 1.0,
                     density: 0.65,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "slate".into(),
                 },
@@ -221,6 +242,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 0.65,
                     density: 0.6,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "charcoal".into(),
                 },
@@ -237,6 +259,7 @@ impl AppState {
                 params: WallpaperParams {
                     speed: 0.85,
                     density: 0.6,
+                    custom: 0.5,
                     fit: FitMode::Cover,
                     palette: "paper".into(),
                 },
@@ -265,6 +288,7 @@ impl AppState {
             library: Self::builtin_wallpapers(),
             assignments: HashMap::new(),
             settings: EngineSettings::default(),
+            addons: Vec::new(),
         }
     }
 
@@ -326,6 +350,7 @@ impl AppState {
             WallpaperKind::Video => "Local Video (FFmpeg -> DX12)",
             WallpaperKind::Image => "Local Image (DX12)",
             WallpaperKind::Shader => "DX12 Shader",
+            WallpaperKind::Addon => "OSAVM Addon",
         };
 
         let item = WallpaperItem {

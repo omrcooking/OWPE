@@ -9,6 +9,10 @@ cbuffer FrameParams : register(b0) {
     uint  u_media_w;
     uint  u_media_h;
     uint  u_fit;
+    float u_addon0;
+    float u_addon1;
+    float u_addon2;
+    float u_addon3;
     uint  u_pad0;
     uint  u_pad1;
 };

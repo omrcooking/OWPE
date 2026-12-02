@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -8,16 +9,49 @@ use std::time::{Duration, Instant};
 
 use siftx12::{
     Buffer, BufferDesc, ClearColor, CommandListType, CullMode, DescriptorHeapType, Device,
-    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, PixelFormat, PrimitiveTopology,
-    ResourceState, RootSignatureBuilder, ScissorRect, ShaderStage, ShaderVisibility, SwapChain,
-    SwapChainDesc, Viewport, compile_hlsl,
+    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, PipelineState, PixelFormat,
+    PrimitiveTopology, ResourceState, RootSignatureBuilder, ScissorRect, ShaderStage,
+    ShaderVisibility, SwapChain, SwapChainDesc, Viewport, compile_hlsl,
 };
 
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
+use crate::osavm::{AddonPermissions, OwpeSecureVm};
 use crate::win32;
 
 const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const ADDON_HLSL_PRELUDE: &str = r#"
+cbuffer FrameParams : register(b0) {
+    float u_time;
+    float u_width;
+    float u_height;
+    float u_speed;
+    float u_density;
+    uint  u_palette;
+    uint  u_shader;
+    uint  u_media_w;
+    uint  u_media_h;
+    uint  u_fit;
+    float u_addon0;
+    float u_addon1;
+    float u_addon2;
+    float u_addon3;
+    uint  u_pad0;
+    uint  u_pad1;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+"#;
+
+#[derive(Debug, Clone)]
+pub struct AddonRuntimeSpec {
+    pub shader_path: Option<PathBuf>,
+    pub script_path: Option<PathBuf>,
+    pub permissions: AddonPermissions,
+}
 
 #[derive(Debug, Clone)]
 enum WorkerMsg {
@@ -25,6 +59,7 @@ enum WorkerMsg {
         item: WallpaperItem,
         params: WallpaperParams,
         fps: u32,
+        addon: Option<AddonRuntimeSpec>,
     },
     SetPaused(bool),
     Stop,
@@ -67,6 +102,7 @@ impl Dx12Engine {
         params: WallpaperParams,
         paused: bool,
         fps: u32,
+        addon: Option<AddonRuntimeSpec>,
     ) -> Result<(), String> {
         if target == "span" {
             let to_remove: Vec<String> = self
@@ -85,7 +121,12 @@ impl Dx12Engine {
         }
 
         if let Some(existing) = self.workers.get(target) {
-            let _ = existing.tx.send(WorkerMsg::Update { item, params, fps });
+            let _ = existing.tx.send(WorkerMsg::Update {
+                item,
+                params,
+                fps,
+                addon,
+            });
             let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
             return Ok(());
         }
@@ -97,7 +138,9 @@ impl Dx12Engine {
         let join = thread::Builder::new()
             .name(format!("owpe-dx12-{target}"))
             .spawn(move || {
-                run_dx12_worker(x, y, width, height, item, params, paused, fps, rx, init_tx);
+                run_dx12_worker(
+                    x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
+                );
             })
             .map_err(|e| format!("Failed to spawn DX12 render thread: {e}"))?;
 
@@ -126,9 +169,15 @@ impl Dx12Engine {
         item: WallpaperItem,
         params: WallpaperParams,
         fps: u32,
+        addon: Option<AddonRuntimeSpec>,
     ) {
         if let Some(w) = self.workers.get(target) {
-            let _ = w.tx.send(WorkerMsg::Update { item, params, fps });
+            let _ = w.tx.send(WorkerMsg::Update {
+                item,
+                params,
+                fps,
+                addon,
+            });
         }
     }
 
@@ -249,6 +298,7 @@ fn run_dx12_worker(
     mut params: WallpaperParams,
     mut paused: bool,
     mut fps: u32,
+    mut addon_spec: Option<AddonRuntimeSpec>,
     rx: Receiver<WorkerMsg>,
     init_tx: Sender<Result<(), String>>,
 ) {
@@ -292,7 +342,7 @@ fn run_dx12_worker(
         let ps_media = compile_hlsl(HLSL_SOURCE, "ps_media", ShaderStage::Pixel, false)?;
 
         let mut rs_builder = RootSignatureBuilder::new();
-        rs_builder.add_constants_32bit(0, 0, 12, ShaderVisibility::Pixel)?;
+        rs_builder.add_constants_32bit(0, 0, 16, ShaderVisibility::Pixel)?;
         rs_builder.add_srv(0, 0, ShaderVisibility::Pixel)?;
         let root_sig = rs_builder.build(&device)?;
 
@@ -322,6 +372,7 @@ fn run_dx12_worker(
             swap_chain,
             rtv_heap,
             back_buffers,
+            vs,
             root_sig,
             shader_pso,
             media_pso,
@@ -338,6 +389,7 @@ fn run_dx12_worker(
         swap_chain,
         rtv_heap,
         back_buffers,
+        vs_bytecode,
         root_sig,
         shader_pso,
         media_pso,
@@ -357,6 +409,9 @@ fn run_dx12_worker(
     let mut media_buffer: Option<Buffer> = None;
     let mut media_dims: (u32, u32) = (0, 0);
     let mut video_pipe: Option<VideoPipe> = None;
+    let mut addon_pso: Option<PipelineState> = None;
+    let mut addon_vm: Option<OwpeSecureVm> = None;
+    let mut addon_uniforms: [f32; 4] = [0.0; 4];
     let mut loaded_source = String::new();
     let mut sim_time: f32 = 0.0;
     let mut last_tick = Instant::now();
@@ -377,10 +432,12 @@ fn run_dx12_worker(
                     item: next_item,
                     params: next_params,
                     fps: next_fps,
+                    addon: next_addon,
                 } => {
                     item = next_item;
                     params = next_params;
                     fps = next_fps.clamp(15, 60);
+                    addon_spec = next_addon;
                     needs_static_redraw = true;
                 }
                 WorkerMsg::SetPaused(p) => {
@@ -396,12 +453,15 @@ fn run_dx12_worker(
             break;
         }
 
-        // Load or switch media resource when source changes
+        // Load or switch media / addon resource when source changes
         if loaded_source != item.source {
             loaded_source = item.source.clone();
             video_pipe = None;
             media_buffer = None;
             media_dims = (0, 0);
+            addon_pso = None;
+            addon_vm = None;
+            addon_uniforms = [0.0; 4];
             needs_static_redraw = true;
 
             match item.kind {
@@ -432,6 +492,35 @@ fn run_dx12_worker(
                         }
                     }
                 }
+                WallpaperKind::Addon => {
+                    if let Some(spec) = addon_spec.as_ref() {
+                        if let Some(script_path) = spec.script_path.as_deref() {
+                            if let Ok(vm) = OwpeSecureVm::load_from_file(script_path, &spec.permissions) {
+                                addon_vm = Some(vm);
+                            }
+                        }
+                        if let Some(shader_path) = spec.shader_path.as_deref() {
+                            if let Ok(user_hlsl) = std::fs::read_to_string(shader_path) {
+                                let full_hlsl = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
+                                if let Ok(ps) = compile_hlsl(&full_hlsl, "ps_addon", ShaderStage::Pixel, false) {
+                                    if let Ok(desc) = GraphicsPipelineDesc::new(
+                                        &root_sig,
+                                        &vs_bytecode,
+                                        &[PixelFormat::R8G8B8A8Unorm],
+                                    ) {
+                                        let desc = desc
+                                            .with_pixel_shader(&ps)
+                                            .with_cull_mode(CullMode::None)
+                                            .with_topology_type(PrimitiveTopology::TriangleList);
+                                        if let Ok(pso) = device.create_graphics_pipeline(&desc) {
+                                            addon_pso = Some(pso);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 WallpaperKind::Shader => {}
             }
         }
@@ -455,6 +544,15 @@ fn run_dx12_worker(
             sim_time += dt * params.speed.clamp(0.05, 3.0);
         }
 
+        // Execute addon script inside OWPE Secure Addon Virtual Machine (OSAVM)
+        if item.kind == WallpaperKind::Addon {
+            if let Some(vm) = addon_vm.as_ref() {
+                if let Ok(vals) = vm.eval_frame(sim_time, dt, params.speed, params.density, params.custom) {
+                    addon_uniforms = vals;
+                }
+            }
+        }
+
         // Pull next video frame from FFmpeg if active
         if item.kind == WallpaperKind::Video && !paused {
             if let (Some(pipe), Some(buf)) = (video_pipe.as_mut(), media_buffer.as_mut()) {
@@ -466,9 +564,8 @@ fn run_dx12_worker(
 
         let back_idx = swap_chain.current_back_buffer_index();
         let back_res = &back_buffers[back_idx as usize];
-        let is_media = item.kind != WallpaperKind::Shader;
 
-        let constants: [u32; 12] = [
+        let constants: [u32; 16] = [
             sim_time.to_bits(),
             (w_u32 as f32).to_bits(),
             (h_u32 as f32).to_bits(),
@@ -479,9 +576,19 @@ fn run_dx12_worker(
             media_dims.0,
             media_dims.1,
             params.fit.as_u32(),
+            addon_uniforms[0].to_bits(),
+            addon_uniforms[1].to_bits(),
+            addon_uniforms[2].to_bits(),
+            addon_uniforms[3].to_bits(),
             0,
             0,
         ];
+
+        let active_pso = match item.kind {
+            WallpaperKind::Video | WallpaperKind::Image => &media_pso,
+            WallpaperKind::Addon => addon_pso.as_ref().unwrap_or(&shader_pso),
+            WallpaperKind::Shader => &shader_pso,
+        };
 
         let render_ok = (|| -> siftx12::Result<()> {
             allocator.reset()?;
@@ -504,7 +611,7 @@ fn run_dx12_worker(
                     rec.set_scissor_rects(&[sc]);
                 }
                 rec.set_graphics_root_signature(&root_sig)?;
-                rec.set_pipeline_state(if is_media { &media_pso } else { &shader_pso });
+                rec.set_pipeline_state(active_pso);
                 rec.set_graphics_root_32bit_constants(0, &constants, 0)?;
                 let srv_buf = media_buffer.as_ref().unwrap_or(&dummy_srv);
                 rec.set_graphics_root_srv(1, srv_buf)?;

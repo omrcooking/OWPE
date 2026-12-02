@@ -10,6 +10,9 @@ siftx12 = { path = "../siftx12" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+rhai = { version = "1.21", default-features = false, features = ["std", "f32_float", "sync", "no_object", "no_closure"] }
 rfd = "0.15"
 tray-icon = "0.19"
 dirs = "6.0"

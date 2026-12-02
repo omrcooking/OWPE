@@ -1,0 +1,20 @@
+[addon]
+id = "solar-pulse"
+name = "Solar Pulse (OSAVM)"
+version = "1.0.0"
+author = "omrcooking"
+description = "Time-reactive harmonic rings driven by OSAVM Rhai script + DX12 HLSL"
+
+[entry]
+script = "Content/main.rhai"
+shader = "Content/shader.hlsl"
+
+[permissions]
+read_time = true
+
+[[params]]
+key = "intensity"
+label = "Pulse Intensity"
+min = 0.2
+max = 2.0
+default = 1.0

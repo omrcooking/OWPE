@@ -2,10 +2,11 @@
 
 mod config;
 mod dx12_engine;
+mod osavm;
 mod win32;
 
 use config::{AppState, FitMode, MonitorAssignment, WallpaperItem, WallpaperKind, WallpaperParams};
-use dx12_engine::Dx12Engine;
+use dx12_engine::{AddonRuntimeSpec, Dx12Engine};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
@@ -47,6 +48,7 @@ enum FilterKind {
     Shader,
     Video,
     Image,
+    Addon,
 }
 
 #[derive(Debug)]
@@ -266,6 +268,8 @@ struct OwpeApp {
     studio_visible: Arc<AtomicBool>,
     autostart: bool,
     error_banner: Option<String>,
+    show_addon_consent: bool,
+    consent_checkbox: bool,
     preview_time: f32,
     last_frame: Instant,
     tray_rx: Receiver<TrayAction>,
@@ -401,6 +405,25 @@ impl OwpeApp {
         if let Ok(mut eng) = engine.lock() {
             for (target, assign) in &state.assignments {
                 if let Some(item) = state.library.iter().find(|w| w.id == assign.wallpaper_id) {
+                    if item.kind == WallpaperKind::Addon && !state.settings.addons_enabled {
+                        continue;
+                    }
+                    let addon_spec = if item.kind == WallpaperKind::Addon {
+                        state
+                            .addons
+                            .iter()
+                            .find(|a| a.enabled && a.manifest.addon.id == item.source)
+                            .map(|a| AddonRuntimeSpec {
+                                shader_path: a.shader_path(),
+                                script_path: a.script_path(),
+                                permissions: a.manifest.permissions.clone(),
+                            })
+                    } else {
+                        None
+                    };
+                    if item.kind == WallpaperKind::Addon && addon_spec.is_none() {
+                        continue;
+                    }
                     if let Some(rect) = resolve_target_rect(target, &monitors, virtual_bounds) {
                         if let Err(err) = eng.apply(
                             target,
@@ -409,6 +432,7 @@ impl OwpeApp {
                             assign.params.clone(),
                             assign.paused,
                             state.settings.target_fps,
+                            addon_spec,
                         ) {
                             error_banner = Some(err);
                         }
@@ -446,6 +470,8 @@ impl OwpeApp {
             studio_visible,
             autostart: win32::is_autostart_enabled(),
             error_banner,
+            show_addon_consent: false,
+            consent_checkbox: false,
             preview_time: 0.0,
             last_frame: Instant::now(),
             tray_rx,
@@ -469,6 +495,111 @@ impl OwpeApp {
             .find(|w| w.id == self.selected_wallpaper_id)
     }
 
+    fn addon_spec_for(&self, item: &WallpaperItem) -> Option<AddonRuntimeSpec> {
+        if item.kind != WallpaperKind::Addon || !self.state.settings.addons_enabled {
+            return None;
+        }
+        self.state
+            .addons
+            .iter()
+            .find(|a| a.enabled && a.manifest.addon.id == item.source)
+            .map(|a| AddonRuntimeSpec {
+                shader_path: a.shader_path(),
+                script_path: a.script_path(),
+                permissions: a.manifest.permissions.clone(),
+            })
+    }
+
+    fn sync_addons_to_library(&mut self) {
+        // Remove disabled or globally-off addon entries from active library & stop running ones
+        let allowed_ids: Vec<String> = if self.state.settings.addons_enabled {
+            self.state
+                .addons
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.wallpaper_id())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let removed_wp_ids: Vec<String> = self
+            .state
+            .library
+            .iter()
+            .filter(|w| w.kind == WallpaperKind::Addon && !allowed_ids.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect();
+
+        if !removed_wp_ids.is_empty() {
+            self.state
+                .library
+                .retain(|w| w.kind != WallpaperKind::Addon || allowed_ids.contains(&w.id));
+            let stop_targets: Vec<String> = self
+                .state
+                .assignments
+                .iter()
+                .filter(|(_, a)| removed_wp_ids.contains(&a.wallpaper_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for t in stop_targets {
+                self.state.assignments.remove(&t);
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.stop_target(&t);
+                }
+            }
+        }
+
+        if self.state.settings.addons_enabled {
+            for addon in &self.state.addons {
+                if !addon.enabled {
+                    continue;
+                }
+                let wp_id = addon.wallpaper_id();
+                if !self.state.library.iter().any(|w| w.id == wp_id) {
+                    let custom_default = addon
+                        .manifest
+                        .params
+                        .first()
+                        .map(|p| p.default)
+                        .unwrap_or(0.5);
+                    self.state.library.push(WallpaperItem {
+                        id: wp_id,
+                        title: addon.manifest.addon.name.clone(),
+                        subtitle: format!(
+                            "OSAVM Addon v{} · {}",
+                            addon.manifest.addon.version, addon.manifest.addon.author
+                        ),
+                        kind: WallpaperKind::Addon,
+                        source: addon.manifest.addon.id.clone(),
+                        resolution: "OSAVM · DX12".into(),
+                        builtin: false,
+                        tags: vec!["addon".into(), "owpe".into()],
+                        params: WallpaperParams {
+                            custom: custom_default,
+                            ..WallpaperParams::default()
+                        },
+                    });
+                }
+            }
+        }
+
+        if !self
+            .state
+            .library
+            .iter()
+            .any(|w| w.id == self.selected_wallpaper_id)
+        {
+            self.selected_wallpaper_id = self
+                .state
+                .library
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_default();
+        }
+        let _ = self.state.save();
+    }
+
     fn apply_selected(&mut self) {
         self.monitors = win32::enumerate_monitors();
         self.virtual_bounds = win32::get_virtual_desktop_bounds();
@@ -476,6 +607,11 @@ impl OwpeApp {
         let Some(item) = self.selected_wallpaper().cloned() else {
             return;
         };
+        if item.kind == WallpaperKind::Addon && !self.state.settings.addons_enabled {
+            self.error_banner = Some("Enable OSAVM Addons before running .owpe packages.".into());
+            return;
+        }
+        let addon_spec = self.addon_spec_for(&item);
         let target = self.target_key();
         let Some(rect) = resolve_target_rect(&target, &self.monitors, self.virtual_bounds) else {
             self.error_banner = Some("Target monitor could not be resolved.".into());
@@ -503,6 +639,7 @@ impl OwpeApp {
                     params.clone(),
                     paused,
                     self.state.settings.target_fps,
+                    addon_spec,
                 )
             });
 
@@ -534,8 +671,15 @@ impl OwpeApp {
             if assign.wallpaper_id == wp_id {
                 assign.params = params.clone();
                 if let Some(item) = self.state.library.iter().find(|w| w.id == wp_id).cloned() {
+                    let addon_spec = self.addon_spec_for(&item);
                     if let Ok(eng) = self.engine.lock() {
-                        eng.update_params(&target, item, params, self.state.settings.target_fps);
+                        eng.update_params(
+                            &target,
+                            item,
+                            params,
+                            self.state.settings.target_fps,
+                            addon_spec,
+                        );
                     }
                 }
             }
@@ -557,6 +701,7 @@ impl OwpeApp {
             let label = match wp.kind {
                 WallpaperKind::Video => "VIDEO · DX12",
                 WallpaperKind::Image => "IMAGE · DX12",
+                WallpaperKind::Addon => "OSAVM · ADDON",
                 WallpaperKind::Shader => "SHADER",
             };
             painter.text(
@@ -967,7 +1112,7 @@ impl OwpeApp {
                         let mut params = wp.params.clone();
                         let mut changed = false;
 
-                        if wp.kind == WallpaperKind::Shader {
+                        if wp.kind == WallpaperKind::Shader || wp.kind == WallpaperKind::Addon {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Motion Speed").size(12.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -995,6 +1140,32 @@ impl OwpeApp {
                             });
                             if braun_slider(ui, &mut params.density, 0.1..=1.0) {
                                 changed = true;
+                            }
+
+                            if wp.kind == WallpaperKind::Addon {
+                                if let Some(pdef) = self
+                                    .state
+                                    .addons
+                                    .iter()
+                                    .find(|a| a.manifest.addon.id == wp.source)
+                                    .and_then(|a| a.manifest.params.first())
+                                    .cloned()
+                                {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&pdef.label).size(12.0));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{:.2}", params.custom))
+                                                    .size(12.0)
+                                                    .monospace(),
+                                            );
+                                        });
+                                    });
+                                    if braun_slider(ui, &mut params.custom, pdef.min..=pdef.max) {
+                                        changed = true;
+                                    }
+                                }
                             }
 
                             ui.add_space(10.0);
@@ -1096,12 +1267,14 @@ impl OwpeApp {
                                             .find(|w| w.id == assign.wallpaper_id)
                                             .cloned()
                                         {
+                                            let addon_spec = self.addon_spec_for(&item);
                                             if let Ok(eng) = self.engine.lock() {
                                                 eng.update_params(
                                                     target,
                                                     item,
                                                     assign.params.clone(),
                                                     fps,
+                                                    addon_spec,
                                                 );
                                             }
                                         }
@@ -1161,6 +1334,146 @@ impl OwpeApp {
                         if let Err(e) = win32::set_autostart_enabled(self.autostart) {
                             self.error_banner = Some(e);
                             self.autostart = win32::is_autostart_enabled();
+                        }
+                    }
+
+                    // OSAVM — OWPE Secure Addon Virtual Machine section (OFF by default)
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ADDONS · OSAVM")
+                                .size(11.0)
+                                .strong()
+                                .color(tokens::INK_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let badge = if self.state.settings.addons_enabled {
+                                RichText::new("SANDBOX ON")
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(tokens::STATUS_ACTIVE)
+                            } else {
+                                RichText::new("DISABLED")
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(tokens::INK_MUTED)
+                            };
+                            ui.label(badge);
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let mut want_addons = self.state.settings.addons_enabled;
+                    if ui
+                        .checkbox(&mut want_addons, "Enable .owpe Addon VM")
+                        .changed()
+                    {
+                        if want_addons && !self.state.settings.addons_risk_accepted {
+                            self.consent_checkbox = false;
+                            self.show_addon_consent = true;
+                        } else {
+                            self.state.settings.addons_enabled = want_addons;
+                            self.sync_addons_to_library();
+                        }
+                    }
+
+                    if self.state.settings.addons_enabled {
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::Button::new(RichText::new("Import .owpe Addon").size(12.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Install .owpe Addon Package")
+                                .add_filter("OWPE Addon Package", &["owpe"])
+                                .pick_file()
+                            {
+                                match osavm::install_owpe_package(&path) {
+                                    Ok(installed) => {
+                                        self.state
+                                            .addons
+                                            .retain(|a| a.manifest.addon.id != installed.manifest.addon.id);
+                                        self.state.addons.push(installed);
+                                        self.error_banner = None;
+                                        let _ = self.state.save();
+                                    }
+                                    Err(err) => self.error_banner = Some(err),
+                                }
+                            }
+                        }
+
+                        if self.state.addons.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("No .owpe packages installed.")
+                                    .size(11.5)
+                                    .color(tokens::INK_MUTED),
+                            );
+                        } else {
+                            ui.add_space(6.0);
+                            let mut toggle_changed = false;
+                            let mut remove_idx: Option<usize> = None;
+
+                            for (idx, addon) in self.state.addons.iter_mut().enumerate() {
+                                Frame::new()
+                                    .fill(tokens::BG_CANVAS)
+                                    .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .checkbox(
+                                                    &mut addon.enabled,
+                                                    RichText::new(&addon.manifest.addon.name)
+                                                        .size(12.0)
+                                                        .strong(),
+                                                )
+                                                .changed()
+                                            {
+                                                toggle_changed = true;
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("×")
+                                                            .color(tokens::STATUS_ERROR),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                        let perm_str = if addon.manifest.permissions.read_time {
+                                            format!("v{} · perm: time", addon.manifest.addon.version)
+                                        } else {
+                                            format!("v{} · perm: none", addon.manifest.addon.version)
+                                        };
+                                        ui.label(
+                                            RichText::new(perm_str)
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens::INK_MUTED),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
+
+                            if let Some(idx) = remove_idx {
+                                let removed = self.state.addons.remove(idx);
+                                let _ = std::fs::remove_dir_all(&removed.root_dir);
+                                toggle_changed = true;
+                            }
+                            if toggle_changed {
+                                self.sync_addons_to_library();
+                            }
                         }
                     }
                 });
@@ -1379,6 +1692,7 @@ impl OwpeApp {
                             (FilterKind::Shader, "DX12 Shader"),
                             (FilterKind::Video, "Video"),
                             (FilterKind::Image, "Image"),
+                            (FilterKind::Addon, "Addons"),
                         ] {
                             if ui.selectable_label(self.filter == fk, lbl).clicked() {
                                 self.filter = fk;
@@ -1404,6 +1718,7 @@ impl OwpeApp {
                             FilterKind::Shader => w.kind == WallpaperKind::Shader,
                             FilterKind::Video => w.kind == WallpaperKind::Video,
                             FilterKind::Image => w.kind == WallpaperKind::Image,
+                            FilterKind::Addon => w.kind == WallpaperKind::Addon,
                         })
                         .filter(|w| {
                             q.is_empty()
@@ -1571,6 +1886,71 @@ impl eframe::App for OwpeApp {
         self.render_title_bar(ctx);
         self.render_inspector(ctx);
         self.render_main_stage(ctx);
+
+        // Explicit Risk Consent Modal before enabling OSAVM Addons
+        if self.show_addon_consent {
+            egui::Window::new("OWPE Secure Addon Virtual Machine — Risk Notice")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(430.0, 220.0))
+                .frame(
+                    Frame::new()
+                        .fill(tokens::BG_SURFACE)
+                        .stroke(Stroke::new(1.5, tokens::INK_PRIMARY))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Third-Party .owpe Addon Security Notice")
+                            .size(15.0)
+                            .strong()
+                            .color(tokens::INK_PRIMARY),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Addons are disabled by default. Although OWPE executes scripts inside \
+                             the sandboxed OWPE Secure Addon Virtual Machine (OSAVM) with no file, \
+                             network, or process access and strict operation/memory limits, third-party \
+                             .owpe packages and GPU shaders still run untrusted code.",
+                        )
+                        .size(12.0)
+                        .color(tokens::INK_SECONDARY),
+                    );
+                    ui.add_space(10.0);
+                    ui.checkbox(
+                        &mut self.consent_checkbox,
+                        "I understand and accept all security and malware risks.",
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.show_addon_consent = false;
+                            self.consent_checkbox = false;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let confirm_btn = egui::Button::new(
+                                RichText::new("Accept & Enable OSAVM")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(tokens::ACCENT_INK),
+                            )
+                            .fill(tokens::ACCENT);
+                            if ui
+                                .add_enabled(self.consent_checkbox, confirm_btn)
+                                .clicked()
+                            {
+                                self.state.settings.addons_risk_accepted = true;
+                                self.state.settings.addons_enabled = true;
+                                self.show_addon_consent = false;
+                                self.sync_addons_to_library();
+                            }
+                        });
+                    });
+                });
+        }
 
         // Gentle 12 FPS preview repaint only while Studio window is visible
         ctx.request_repaint_after(Duration::from_millis(80));
