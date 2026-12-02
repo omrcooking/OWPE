@@ -1214,14 +1214,6 @@ impl OwpeApp {
                                                     changed = true;
                                                 }
                                             }
-                                            if !params.asset_path.is_empty()
-                                                && ui
-                                                    .button(RichText::new("Default").size(12.0))
-                                                    .clicked()
-                                            {
-                                                params.asset_path.clear();
-                                                changed = true;
-                                            }
                                         });
                                         if !params.asset_path.is_empty() {
                                             let fname = std::path::Path::new(&params.asset_path)

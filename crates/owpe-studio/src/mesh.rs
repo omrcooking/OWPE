@@ -251,12 +251,18 @@ impl MeshData {
     }
 }
 
+pub fn default_object_color() -> [f32; 3] {
+    [0.84, 0.82, 0.78]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneObject {
     pub id: u64,
     pub name: String,
     pub source: MeshSource,
     pub transform: Transform3D,
+    #[serde(default = "default_object_color")]
+    pub color: [f32; 3],
     pub visible: bool,
     #[serde(skip)]
     pub mesh: Option<MeshData>,

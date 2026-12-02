@@ -14,8 +14,13 @@ use eframe::egui::{
 };
 
 use exporter::{export_owpe_package, load_project, save_project, StudioProject};
-use mesh::{build_primitive, load_obj_file, write_obj_to_path, MeshData, MeshSource, PrimitiveKind, SceneObject, Transform3D};
-use viewport::{make_viewport_callback, DrawItem, GlViewportRenderer, ViewportDrawParams};
+use mesh::{
+    build_primitive, default_object_color, load_obj_file, write_obj_to_path, MeshData, MeshSource,
+    PrimitiveKind, SceneObject, Transform3D,
+};
+use viewport::{
+    make_viewport_callback, palette_colors, DrawItem, GlViewportRenderer, ViewportDrawParams,
+};
 
 mod tokens {
     use eframe::egui::Color32;
@@ -51,6 +56,8 @@ struct StudioApp {
     cam_pitch: f32,
     cam_distance: f32,
     palette: u32,
+    bg_color: [f32; 3],
+    rim_color: [f32; 3],
     rim_strength: f32,
     show_grid: bool,
     wireframe: bool,
@@ -78,12 +85,14 @@ impl StudioApp {
             None => (None, Some("OpenGL viewport context unavailable.".into())),
         };
 
+        let (init_bg, init_base, init_rim) = palette_colors(0);
         let initial_mesh = build_primitive(PrimitiveKind::TorusKnot);
         let initial_obj = SceneObject {
             id: 1,
             name: "Torus Knot".to_string(),
             source: MeshSource::Primitive(PrimitiveKind::TorusKnot),
             transform: Transform3D::default(),
+            color: init_base,
             visible: true,
             mesh: Some(initial_mesh),
         };
@@ -98,6 +107,8 @@ impl StudioApp {
             cam_pitch: 0.28,
             cam_distance: 3.4,
             palette: 0,
+            bg_color: init_bg,
+            rim_color: init_rim,
             rim_strength: 0.45,
             show_grid: true,
             wireframe: false,
@@ -121,6 +132,7 @@ impl StudioApp {
                 position: [if self.objects.is_empty() { 0.0 } else { offset }, 0.0, 0.0],
                 ..Default::default()
             },
+            color: default_object_color(),
             visible: true,
             mesh: Some(build_primitive(kind)),
         };
@@ -153,6 +165,7 @@ impl StudioApp {
                     name: stem.clone(),
                     source: MeshSource::ObjFile(path.to_string_lossy().to_string()),
                     transform: Transform3D::default(),
+                    color: default_object_color(),
                     visible: true,
                     mesh: Some(mesh),
                 });
@@ -249,6 +262,8 @@ impl StudioApp {
             title: self.title.clone(),
             author: self.author.clone(),
             palette: self.palette,
+            bg_color: self.bg_color,
+            rim_color: self.rim_color,
             rim_strength: self.rim_strength,
             show_grid: self.show_grid,
             turntable: self.turntable,
@@ -274,6 +289,8 @@ impl StudioApp {
                 self.title = proj.title;
                 self.author = proj.author;
                 self.palette = proj.palette;
+                self.bg_color = proj.bg_color;
+                self.rim_color = proj.rim_color;
                 self.rim_strength = proj.rim_strength;
                 self.show_grid = proj.show_grid;
                 self.turntable = proj.turntable;
@@ -590,6 +607,9 @@ impl StudioApp {
                             ui.add_space(6.0);
                             vec3_row(ui, "Scale", &mut obj.transform.scale, 0.02, 0.05..=5.0);
 
+                            ui.add_space(10.0);
+                            color_picker_row(ui, "Object Color", &mut obj.color);
+
                             ui.add_space(8.0);
                             if subtle_button(ui, "Reset Transform").clicked() {
                                 obj.transform = Transform3D::default();
@@ -635,9 +655,22 @@ impl StudioApp {
                                 .clicked()
                             {
                                 self.palette = idx as u32;
+                                let (bg, base, rim) = palette_colors(self.palette);
+                                self.bg_color = bg;
+                                self.rim_color = rim;
+                                if let Some(sel) = self.selected_id {
+                                    if let Some(obj) = self.objects.iter_mut().find(|o| o.id == sel) {
+                                        obj.color = base;
+                                    }
+                                }
                             }
                         }
                     });
+
+                    ui.add_space(10.0);
+                    color_picker_row(ui, "Background Color", &mut self.bg_color);
+                    ui.add_space(6.0);
+                    color_picker_row(ui, "Rim Light Color", &mut self.rim_color);
 
                     ui.add_space(10.0);
                     braun_slider(ui, "Rim Accent", &mut self.rim_strength, 0.0..=1.0);
@@ -786,6 +819,7 @@ impl StudioApp {
                             o.mesh.as_ref().map(|m| DrawItem {
                                 object_id: o.id,
                                 model: o.transform.matrix(),
+                                color: o.color,
                                 selected: self.selected_id == Some(o.id),
                                 mesh: Arc::new(m.clone()),
                             })
@@ -797,7 +831,8 @@ impl StudioApp {
                         pitch: self.cam_pitch,
                         distance: self.cam_distance,
                         time: t,
-                        palette: self.palette,
+                        bg_color: self.bg_color,
+                        rim_color: self.rim_color,
                         rim_strength: self.rim_strength,
                         show_grid: self.show_grid,
                         wireframe: self.wireframe,
@@ -912,6 +947,24 @@ fn vec3_row(
                     .fixed_decimals(2),
             );
         }
+    });
+}
+
+fn color_picker_row(ui: &mut egui::Ui, label: &str, rgb: &mut [f32; 3]) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(tokens::INK_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            ui.label(
+                RichText::new(format!("#{r:02X}{g:02X}{b:02X}"))
+                    .family(FontFamily::Monospace)
+                    .size(10.5)
+                    .color(tokens::INK_MUTED),
+            );
+            ui.color_edit_button_rgb(rgb);
+        });
     });
 }
 

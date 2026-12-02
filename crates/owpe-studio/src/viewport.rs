@@ -106,6 +106,7 @@ struct GpuMesh {
 pub struct DrawItem {
     pub object_id: u64,
     pub model: Mat4,
+    pub color: [f32; 3],
     pub selected: bool,
     pub mesh: Arc<MeshData>,
 }
@@ -115,7 +116,8 @@ pub struct ViewportDrawParams {
     pub pitch: f32,
     pub distance: f32,
     pub time: f32,
-    pub palette: u32,
+    pub bg_color: [f32; 3],
+    pub rim_color: [f32; 3],
     pub rim_strength: f32,
     pub show_grid: bool,
     pub wireframe: bool,
@@ -255,7 +257,13 @@ impl GlViewportRenderer {
         let view = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         let proj = mat4_perspective_rh(42.0f32.to_radians(), aspect, 0.1, 100.0);
         let vp = mat4_mul(proj, view);
-        let (bg_rgb, base_rgb, rim_rgb) = palette_colors(params.palette);
+        let bg_rgb = params.bg_color;
+        let rim_rgb = params.rim_color;
+        let grid_tint = if (bg_rgb[0] + bg_rgb[1] + bg_rgb[2]) > 1.5 {
+            [0.20, 0.19, 0.18]
+        } else {
+            [0.84, 0.82, 0.78]
+        };
 
         unsafe {
             gl.enable(glow::DEPTH_TEST);
@@ -277,7 +285,7 @@ impl GlViewportRenderer {
             if params.show_grid {
                 gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
                 let id = crate::mesh::mat4_identity();
-                gl.uniform_4_f32(loc_base.as_ref(), base_rgb[0], base_rgb[1], base_rgb[2], 0.0);
+                gl.uniform_4_f32(loc_base.as_ref(), grid_tint[0], grid_tint[1], grid_tint[2], 0.0);
                 gl.uniform_4_f32(loc_bg.as_ref(), bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);
                 gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, &vp);
                 gl.uniform_matrix_4_f32_slice(loc_model.as_ref(), false, &id);
@@ -296,9 +304,9 @@ impl GlViewportRenderer {
                     let mvp = mat4_mul(vp, item.model);
                     gl.uniform_4_f32(
                         loc_base.as_ref(),
-                        base_rgb[0],
-                        base_rgb[1],
-                        base_rgb[2],
+                        item.color[0],
+                        item.color[1],
+                        item.color[2],
                         if item.selected { 1.0 } else { 0.0 },
                     );
                     gl.uniform_4_f32(loc_bg.as_ref(), bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0);

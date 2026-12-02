@@ -14,8 +14,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
@@ -362,20 +361,12 @@ pub fn get_cursor_normalized(x: i32, y: i32, width: i32, height: i32) -> (f32, f
 
 pub fn is_fullscreen_app_active() -> bool {
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_BUSY
-                || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE
-            {
-                return true;
-            }
-        }
-
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
             return false;
         }
 
+        // Never pause when the desktop, taskbar, or our own wallpaper host is focused
         let mut cls_buf = [0u16; 128];
         let len = GetClassNameW(fg, &mut cls_buf) as usize;
         if len > 0 {
@@ -390,6 +381,12 @@ pub fn is_fullscreen_app_active() -> bool {
                     | HOST_CLASS_NAME
             ) {
                 return false;
+            }
+        }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
             }
         }
 

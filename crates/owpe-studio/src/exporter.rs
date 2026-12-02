@@ -8,11 +8,22 @@ use zip::CompressionMethod;
 
 use crate::mesh::{bake_scene_to_obj, SceneObject};
 
+fn default_bg_color() -> [f32; 3] {
+    [0.09, 0.09, 0.08]
+}
+fn default_rim_color() -> [f32; 3] {
+    [0.85, 0.26, 0.15]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudioProject {
     pub title: String,
     pub author: String,
     pub palette: u32,
+    #[serde(default = "default_bg_color")]
+    pub bg_color: [f32; 3],
+    #[serde(default = "default_rim_color")]
+    pub rim_color: [f32; 3],
     pub rim_strength: f32,
     pub show_grid: bool,
     pub turntable: bool,
