@@ -116,3 +116,84 @@ macro_rules! export_owpe_addon {
 
 /// Helper alias for opaque native addon handles.
 pub type RawAddonHandle = *mut c_void;
+
+/// Interleaved 3D vertex layout uploaded directly into DirectX 12 GPU vertex buffers (`24` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OwpeVertex3D {
+    /// Local-space XYZ position.
+    pub pos: [f32; 3],
+    /// Smooth unit-length XYZ normal.
+    pub normal: [f32; 3],
+}
+
+/// Borrowed view of a 3D triangle mesh returned by a native GPU-3D addon.
+///
+/// OWPE uploads the vertex and index buffers to DirectX 12 only when `revision` changes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OwpeMesh3DView {
+    pub vertices_ptr: *const OwpeVertex3D,
+    pub vertex_count: u32,
+    pub indices_ptr: *const u32,
+    pub index_count: u32,
+    pub revision: u64,
+}
+
+impl Default for OwpeMesh3DView {
+    fn default() -> Self {
+        Self {
+            vertices_ptr: std::ptr::null(),
+            vertex_count: 0,
+            indices_ptr: std::ptr::null(),
+            index_count: 0,
+            revision: 0,
+        }
+    }
+}
+
+/// Trait implemented by native Rust GPU-3D addons that supply 3D geometry to OWPE's DirectX 12 pipeline.
+pub trait Owpe3DAddon: Send + 'static {
+    /// Creates a new 3D addon instance.
+    fn new() -> Self;
+
+    /// Updates internal state (e.g., loading a new `.obj` file) and returns the current mesh view.
+    fn update_mesh(&mut self, ctx: &OwpeFrameContext) -> OwpeMesh3DView;
+}
+
+/// Exports the C-ABI symbols required by OWPE's hardware DirectX 12 3D addon loader.
+#[macro_export]
+macro_rules! export_owpe_3d_addon {
+    ($addon_ty:ty) => {
+        #[no_mangle]
+        pub extern "C" fn owpe_addon_api_version() -> u32 {
+            $crate::OWPE_ADDON_ABI_VERSION
+        }
+
+        #[no_mangle]
+        pub extern "C" fn owpe_addon_create() -> *mut std::ffi::c_void {
+            let instance = Box::new(<$addon_ty as $crate::Owpe3DAddon>::new());
+            Box::into_raw(instance) as *mut std::ffi::c_void
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn owpe_addon_destroy(ptr: *mut std::ffi::c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut $addon_ty));
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn owpe_addon_get_mesh_3d(
+            ptr: *mut std::ffi::c_void,
+            ctx: *const $crate::OwpeFrameContext,
+        ) -> $crate::OwpeMesh3DView {
+            if ptr.is_null() || ctx.is_null() {
+                return $crate::OwpeMesh3DView::default();
+            }
+            let addon = &mut *(ptr as *mut $addon_ty);
+            let frame_ctx = &*ctx;
+            <$addon_ty as $crate::Owpe3DAddon>::update_mesh(addon, frame_ctx)
+        }
+    };
+}

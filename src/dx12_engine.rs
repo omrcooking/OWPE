@@ -9,18 +9,157 @@ use std::time::{Duration, Instant};
 
 use siftx12::{
     Buffer, BufferDesc, ClearColor, CommandListType, CullMode, DescriptorHeapType, Device,
-    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, PipelineState, PixelFormat,
-    PrimitiveTopology, ResourceState, RootSignatureBuilder, ScissorRect, ShaderStage,
-    ShaderVisibility, SwapChain, SwapChainDesc, Viewport, compile_hlsl,
+    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, IndexFormat, InputElementDesc,
+    PipelineState, PixelFormat, PrimitiveTopology, ResourceState, RootSignatureBuilder,
+    ScissorRect, ShaderStage, ShaderVisibility, SwapChain, SwapChainDesc, Texture2DDesc, Viewport,
+    compile_hlsl,
 };
 
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::osavm::{AddonPermissions, NativeDllAddon, OwpeSecureVm};
 use crate::win32;
-use owpe_sdk::OwpeFrameContext;
+use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 
 const HLSL_SOURCE: &str = include_str!("shaders.hlsl");
+const HLSL_3D_SOURCE: &str = include_str!("shader_3d.hlsl");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Scene3DCb {
+    mvp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    base_col: [f32; 4],
+    rim_col: [f32; 4],
+    bg_col: [f32; 4],
+    pad0: [f32; 4],
+    pad1: [f32; 4],
+}
+
+fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][0] * b[0][c]
+                + a[r][1] * b[1][c]
+                + a[r][2] * b[2][c]
+                + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn mat4_transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = m[c][r];
+        }
+    }
+    out
+}
+
+fn mat4_identity() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rot_y(a: f32) -> [[f32; 4]; 4] {
+    let (s, c) = a.sin_cos();
+    [
+        [c, 0.0, s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rot_x(a: f32) -> [[f32; 4]; 4] {
+    let (s, c) = a.sin_cos();
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, -s, 0.0],
+        [0.0, s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+    let f = 1.0 / (fov_y * 0.5).tan();
+    let nf = 1.0 / (near - far);
+    [
+        [f / aspect.max(0.1), 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, far * nf, near * far * nf],
+        [0.0, 0.0, -1.0, 0.0],
+    ]
+}
+
+fn mat4_look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm = |a: [f32; 3]| {
+        let l = dot(a, a).sqrt().max(1e-6);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+
+    let f = norm(sub(target, eye));
+    let s = norm(cross(f, up));
+    let u = cross(s, f);
+
+    [
+        [s[0], s[1], s[2], -dot(s, eye)],
+        [u[0], u[1], u[2], -dot(u, eye)],
+        [-f[0], -f[1], -f[2], dot(f, eye)],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn palette_3d_colors(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    match idx {
+        1 => (
+            [0.949, 0.937, 0.910], // paper bg
+            [0.24, 0.23, 0.21],    // base surface
+            [0.851, 0.263, 0.149], // vermilion rim
+        ),
+        2 => (
+            [0.078, 0.098, 0.122], // slate
+            [0.58, 0.65, 0.72],
+            [0.878, 0.478, 0.247],
+        ),
+        3 => (
+            [0.071, 0.067, 0.055], // amber
+            [0.76, 0.59, 0.30],
+            [0.910, 0.416, 0.173],
+        ),
+        4 => (
+            [0.082, 0.102, 0.086], // moss
+            [0.60, 0.67, 0.59],
+            [0.788, 0.416, 0.231],
+        ),
+        _ => (
+            [0.086, 0.086, 0.078], // charcoal
+            [0.74, 0.72, 0.68],
+            [0.851, 0.263, 0.149],
+        ),
+    }
+}
+
+fn as_byte_slice<T>(val: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+}
 
 const ADDON_HLSL_PRELUDE: &str = r#"
 cbuffer FrameParams : register(b0) {
@@ -365,6 +504,53 @@ fn run_dx12_worker(
         // Dummy 64-byte upload buffer for shader mode so root SRV is always valid
         let dummy_srv = device.create_buffer(&BufferDesc::new(64, HeapType::Upload)?)?;
 
+        // Hardware DirectX 12 3D pipeline (D32Float depth buffer + Vertex/Index Buffers)
+        let depth_desc =
+            Texture2DDesc::new(w_u32, h_u32, PixelFormat::D32Float)?.with_depth_stencil(Some(1.0))?;
+        let depth_tex = device.create_texture_2d(&depth_desc)?;
+        let dsv_heap = device.create_descriptor_heap(DescriptorHeapType::Dsv, 1, false)?;
+        device.create_depth_stencil_view(&depth_tex, dsv_heap.cpu_handle(0)?)?;
+
+        let vs_3d = compile_hlsl(HLSL_3D_SOURCE, "vs_3d", ShaderStage::Vertex, false)?;
+        let ps_3d = compile_hlsl(HLSL_3D_SOURCE, "ps_3d", ShaderStage::Pixel, false)?;
+        let mut rs3d_builder = RootSignatureBuilder::new();
+        rs3d_builder.allow_input_assembler();
+        rs3d_builder.add_cbv(0, 0, ShaderVisibility::All)?;
+        let root_sig_3d = rs3d_builder.build(&device)?;
+
+        let layout_3d = vec![
+            InputElementDesc::new("POSITION", 0, PixelFormat::R32G32B32Float, 0, 0)?,
+            InputElementDesc::new("NORMAL", 0, PixelFormat::R32G32B32Float, 0, 12)?,
+        ];
+        let pso_3d_desc = GraphicsPipelineDesc::new(&root_sig_3d, &vs_3d, &[PixelFormat::R8G8B8A8Unorm])?
+            .with_pixel_shader(&ps_3d)
+            .with_input_layout(layout_3d)
+            .with_depth_format(PixelFormat::D32Float)?
+            .with_cull_mode(CullMode::None)
+            .with_topology_type(PrimitiveTopology::TriangleList);
+        let pso_3d = device.create_graphics_pipeline(&pso_3d_desc)?;
+
+        let cb_mesh = device.create_buffer(&BufferDesc::new(256, HeapType::Upload)?)?;
+        let cb_floor = device.create_buffer(&BufferDesc::new(256, HeapType::Upload)?)?;
+
+        let floor_verts: [OwpeVertex3D; 4] = [
+            OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
+            OwpeVertex3D { pos: [ 7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
+            OwpeVertex3D { pos: [ 7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
+            OwpeVertex3D { pos: [-7.0, -1.25,  7.0], normal: [0.0, 1.0, 0.0] },
+        ];
+        let floor_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let mut floor_vb = device.create_buffer(&BufferDesc::new(
+            std::mem::size_of_val(&floor_verts) as u64,
+            HeapType::Upload,
+        )?)?;
+        floor_vb.write_bytes(0, as_byte_slice(&floor_verts))?;
+        let mut floor_ib = device.create_buffer(&BufferDesc::new(
+            std::mem::size_of_val(&floor_indices) as u64,
+            HeapType::Upload,
+        )?)?;
+        floor_ib.write_bytes(0, as_byte_slice(&floor_indices))?;
+
         Ok((
             device,
             queue,
@@ -379,6 +565,14 @@ fn run_dx12_worker(
             shader_pso,
             media_pso,
             dummy_srv,
+            depth_tex,
+            dsv_heap,
+            root_sig_3d,
+            pso_3d,
+            cb_mesh,
+            cb_floor,
+            floor_vb,
+            floor_ib,
         ))
     })();
 
@@ -396,6 +590,14 @@ fn run_dx12_worker(
         shader_pso,
         media_pso,
         dummy_srv,
+        _depth_tex,
+        dsv_heap,
+        root_sig_3d,
+        pso_3d,
+        mut cb_mesh,
+        mut cb_floor,
+        floor_vb,
+        floor_ib,
     ) = match init_result {
         Ok(v) => {
             let _ = init_tx.send(Ok(()));
@@ -415,6 +617,12 @@ fn run_dx12_worker(
     let mut addon_vm: Option<OwpeSecureVm> = None;
     let mut addon_dll: Option<NativeDllAddon> = None;
     let mut dll_rgba_buf: Vec<u8> = Vec::new();
+    let mut gpu_vb: Option<Buffer> = None;
+    let mut gpu_ib: Option<Buffer> = None;
+    let mut gpu_index_count: u32 = 0;
+    let mut gpu_mesh_rev: u64 = 0;
+    let mut smooth_mx: f32 = 0.5;
+    let mut smooth_my: f32 = 0.5;
     let mut addon_uniforms: [f32; 4] = [0.0; 4];
     let mut loaded_source = String::new();
     let mut sim_time: f32 = 0.0;
@@ -467,6 +675,10 @@ fn run_dx12_worker(
             addon_vm = None;
             addon_dll = None;
             dll_rgba_buf.clear();
+            gpu_vb = None;
+            gpu_ib = None;
+            gpu_index_count = 0;
+            gpu_mesh_rev = 0;
             addon_uniforms = [0.0; 4];
             needs_static_redraw = true;
 
@@ -502,17 +714,21 @@ fn run_dx12_worker(
                     if let Some(spec) = addon_spec.as_ref() {
                         if let Some(dll_path) = spec.dll_path.as_deref() {
                             if let Ok(dll) = NativeDllAddon::load(dll_path) {
-                                // Render native DLL addons at full native resolution (up to 1920x1080)
-                                let aspect = (w_u32 as f32 / h_u32.max(1) as f32).clamp(0.5, 3.0);
-                                let dh = h_u32.clamp(480, 1080) & !1;
-                                let dw = ((dh as f32 * aspect).round() as u32).clamp(480, 1920) & !1;
-                                let byte_len = (dw as usize) * (dh as usize) * 4;
-                                if let Ok(desc) = BufferDesc::new(byte_len as u64, HeapType::Upload) {
-                                    if let Ok(buf) = device.create_buffer(&desc) {
-                                        dll_rgba_buf = vec![0u8; byte_len];
-                                        media_dims = (dw, dh);
-                                        media_buffer = Some(buf);
-                                        addon_dll = Some(dll);
+                                if dll.is_gpu_3d() {
+                                    addon_dll = Some(dll);
+                                } else {
+                                    // Software RGBA DLL fallback
+                                    let aspect = (w_u32 as f32 / h_u32.max(1) as f32).clamp(0.5, 3.0);
+                                    let dw = ((720.0 * aspect).round() as u32).clamp(480, 1600) & !1;
+                                    let dh = 720u32;
+                                    let byte_len = (dw as usize) * (dh as usize) * 4;
+                                    if let Ok(desc) = BufferDesc::new(byte_len as u64, HeapType::Upload) {
+                                        if let Ok(buf) = device.create_buffer(&desc) {
+                                            dll_rgba_buf = vec![0u8; byte_len];
+                                            media_dims = (dw, dh);
+                                            media_buffer = Some(buf);
+                                            addon_dll = Some(dll);
+                                        }
                                     }
                                 }
                             }
@@ -569,14 +785,15 @@ fn run_dx12_worker(
             sim_time += dt * params.speed.clamp(0.05, 3.0);
         }
 
-        // Execute addon script (OSAVM) or native DLL renderer
+        // Execute addon script (OSAVM), GPU 3D mesh sync, or software RGBA DLL
+        let mut render_gpu_3d = false;
         if item.kind == WallpaperKind::Addon {
-            if let (Some(dll), Some(buf)) = (addon_dll.as_mut(), media_buffer.as_mut()) {
+            if let Some(dll) = addon_dll.as_mut() {
                 let (mx, my, mdown) = win32::get_cursor_normalized(x, y, width, height);
                 let asset_bytes = params.asset_path.as_bytes();
                 let frame_ctx = OwpeFrameContext {
-                    width: media_dims.0,
-                    height: media_dims.1,
+                    width: if dll.is_gpu_3d() { w_u32 } else { media_dims.0 },
+                    height: if dll.is_gpu_3d() { h_u32 } else { media_dims.1 },
                     time: sim_time,
                     dt,
                     speed: params.speed,
@@ -593,8 +810,100 @@ fn run_dx12_worker(
                     },
                     asset_path_len: asset_bytes.len(),
                 };
-                dll.render(&frame_ctx, &mut dll_rgba_buf);
-                let _ = buf.write_bytes(0, &dll_rgba_buf);
+
+                if dll.is_gpu_3d() {
+                    if let Some(view) = dll.get_mesh_3d(&frame_ctx) {
+                        if view.revision != gpu_mesh_rev
+                            && !view.vertices_ptr.is_null()
+                            && !view.indices_ptr.is_null()
+                            && view.vertex_count > 0
+                            && view.index_count > 0
+                        {
+                            let v_bytes = (view.vertex_count as usize) * std::mem::size_of::<OwpeVertex3D>();
+                            let i_bytes = (view.index_count as usize) * std::mem::size_of::<u32>();
+                            if let (Ok(vdesc), Ok(idesc)) = (
+                                BufferDesc::new(v_bytes as u64, HeapType::Upload),
+                                BufferDesc::new(i_bytes as u64, HeapType::Upload),
+                            ) {
+                                if let (Ok(mut vb), Ok(mut ib)) =
+                                    (device.create_buffer(&vdesc), device.create_buffer(&idesc))
+                                {
+                                    let v_slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            view.vertices_ptr.cast::<u8>(),
+                                            v_bytes,
+                                        )
+                                    };
+                                    let i_slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            view.indices_ptr.cast::<u8>(),
+                                            i_bytes,
+                                        )
+                                    };
+                                    if vb.write_bytes(0, v_slice).is_ok()
+                                        && ib.write_bytes(0, i_slice).is_ok()
+                                    {
+                                        gpu_vb = Some(vb);
+                                        gpu_ib = Some(ib);
+                                        gpu_index_count = view.index_count;
+                                        gpu_mesh_rev = view.revision;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Update smooth interactive camera & 3D constant buffers on RTX GPU
+                    let follow = (dt * 6.0).clamp(0.05, 0.35);
+                    smooth_mx += (mx - smooth_mx) * follow;
+                    smooth_my += (my - smooth_my) * follow;
+
+                    let yaw = sim_time * 0.42 + (smooth_mx - 0.5) * 2.5;
+                    let pitch = 0.22 + (smooth_my - 0.5) * 1.1;
+                    let cam_dist = params.custom.clamp(1.8, 5.5);
+                    let cam_pos = [0.0, 0.35, cam_dist];
+
+                    let aspect = w_u32 as f32 / h_u32.max(1) as f32;
+                    let proj = mat4_perspective_rh(45.0_f32.to_radians(), aspect, 0.1, 80.0);
+                    let view_m = mat4_look_at_rh(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+                    let vp = mat4_mul(proj, view_m);
+
+                    let model_mesh = mat4_mul(mat4_rot_x(pitch), mat4_rot_y(yaw));
+                    let mvp_mesh = mat4_mul(vp, model_mesh);
+
+                    let model_floor = mat4_rot_y(yaw * 0.25);
+                    let mvp_floor = mat4_mul(vp, model_floor);
+
+                    let (bg_rgb, base_rgb, rim_rgb) = palette_3d_colors(params.palette_index());
+                    let contour_sheen = ((params.density - 0.75) / 0.25).clamp(0.0, 1.0);
+
+                    let mesh_cb_data = Scene3DCb {
+                        mvp: mat4_transpose(mvp_mesh),
+                        model: mat4_transpose(model_mesh),
+                        cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], sim_time],
+                        base_col: [base_rgb[0], base_rgb[1], base_rgb[2], contour_sheen],
+                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], params.density],
+                        bg_col: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0.0],
+                        pad0: [0.0; 4],
+                        pad1: [0.0; 4],
+                    };
+                    let floor_cb_data = Scene3DCb {
+                        mvp: mat4_transpose(mvp_floor),
+                        model: mat4_transpose(model_floor),
+                        cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], sim_time],
+                        base_col: [base_rgb[0], base_rgb[1], base_rgb[2], 0.0],
+                        rim_col: [rim_rgb[0], rim_rgb[1], rim_rgb[2], 0.0],
+                        bg_col: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
+                        pad0: [0.0; 4],
+                        pad1: [0.0; 4],
+                    };
+                    let _ = cb_mesh.write_bytes(0, as_byte_slice(&mesh_cb_data));
+                    let _ = cb_floor.write_bytes(0, as_byte_slice(&floor_cb_data));
+                    render_gpu_3d = gpu_vb.is_some() && gpu_ib.is_some();
+                } else if let Some(buf) = media_buffer.as_mut() {
+                    dll.render_rgba(&frame_ctx, &mut dll_rgba_buf);
+                    let _ = buf.write_bytes(0, &dll_rgba_buf);
+                }
             } else if let Some(vm) = addon_vm.as_ref() {
                 if let Ok(vals) = vm.eval_frame(sim_time, dt, params.speed, params.density, params.custom) {
                     addon_uniforms = vals;
@@ -645,9 +954,13 @@ fn run_dx12_worker(
             WallpaperKind::Shader => &shader_pso,
         };
 
+        let (bg_3d, _, _) = palette_3d_colors(params.palette_index());
+        let clear_3d = ClearColor::new(bg_3d[0], bg_3d[1], bg_3d[2], 1.0).ok();
+
         let render_ok = (|| -> siftx12::Result<()> {
             allocator.reset()?;
             let rtv = rtv_heap.cpu_handle(back_idx)?;
+            let dsv = dsv_heap.cpu_handle(0)?;
             {
                 let mut rec = cmd_list.begin(&allocator)?;
                 rec.raw_resource_barrier(
@@ -655,23 +968,50 @@ fn run_dx12_worker(
                     ResourceState::Present,
                     ResourceState::RenderTarget,
                 )?;
-                rec.set_render_targets(&[rtv], None)?;
-                if let Some(c) = clear {
-                    rec.clear_render_target_view(rtv, c)?;
-                }
                 if let Some(vp) = viewport {
                     rec.set_viewports(&[vp]);
                 }
                 if let Some(sc) = scissor {
                     rec.set_scissor_rects(&[sc]);
                 }
-                rec.set_graphics_root_signature(&root_sig)?;
-                rec.set_pipeline_state(active_pso);
-                rec.set_graphics_root_32bit_constants(0, &constants, 0)?;
-                let srv_buf = media_buffer.as_ref().unwrap_or(&dummy_srv);
-                rec.set_graphics_root_srv(1, srv_buf)?;
-                rec.set_primitive_topology(PrimitiveTopology::TriangleList);
-                rec.draw_instanced(3, 1, 0, 0)?;
+
+                if render_gpu_3d {
+                    rec.set_render_targets(&[rtv], Some(dsv))?;
+                    if let Some(c) = clear_3d {
+                        rec.clear_render_target_view(rtv, c)?;
+                    }
+                    rec.clear_depth_stencil_view(dsv, 1.0)?;
+                    rec.set_graphics_root_signature(&root_sig_3d)?;
+                    rec.set_pipeline_state(&pso_3d);
+                    rec.set_primitive_topology(PrimitiveTopology::TriangleList);
+
+                    // Draw anti-aliased 3D studio floor grid
+                    rec.set_graphics_root_cbv(0, &cb_floor)?;
+                    rec.set_vertex_buffer(0, &floor_vb, std::mem::size_of::<OwpeVertex3D>() as u32)?;
+                    rec.set_index_buffer(&floor_ib, IndexFormat::U32)?;
+                    rec.draw_indexed_instanced(6, 1, 0, 0, 0)?;
+
+                    // Draw hardware-accelerated 3D mesh
+                    if let (Some(vb), Some(ib)) = (gpu_vb.as_ref(), gpu_ib.as_ref()) {
+                        rec.set_graphics_root_cbv(0, &cb_mesh)?;
+                        rec.set_vertex_buffer(0, vb, std::mem::size_of::<OwpeVertex3D>() as u32)?;
+                        rec.set_index_buffer(ib, IndexFormat::U32)?;
+                        rec.draw_indexed_instanced(gpu_index_count, 1, 0, 0, 0)?;
+                    }
+                } else {
+                    rec.set_render_targets(&[rtv], None)?;
+                    if let Some(c) = clear {
+                        rec.clear_render_target_view(rtv, c)?;
+                    }
+                    rec.set_graphics_root_signature(&root_sig)?;
+                    rec.set_pipeline_state(active_pso);
+                    rec.set_graphics_root_32bit_constants(0, &constants, 0)?;
+                    let srv_buf = media_buffer.as_ref().unwrap_or(&dummy_srv);
+                    rec.set_graphics_root_srv(1, srv_buf)?;
+                    rec.set_primitive_topology(PrimitiveTopology::TriangleList);
+                    rec.draw_instanced(3, 1, 0, 0)?;
+                }
+
                 rec.raw_resource_barrier(
                     back_res,
                     ResourceState::RenderTarget,

@@ -1,5 +1,5 @@
 use libloading::Library;
-use owpe_sdk::{OwpeFrameContext, RawAddonHandle, OWPE_ADDON_ABI_VERSION};
+use owpe_sdk::{OwpeFrameContext, OwpeMesh3DView, RawAddonHandle, OWPE_ADDON_ABI_VERSION};
 use rhai::{AST, Engine, Scope};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -386,13 +386,19 @@ type FnApiVersion = unsafe extern "C" fn() -> u32;
 type FnCreate = unsafe extern "C" fn() -> RawAddonHandle;
 type FnDestroy = unsafe extern "C" fn(RawAddonHandle);
 type FnRender = unsafe extern "C" fn(RawAddonHandle, *const OwpeFrameContext, *mut u8, usize);
+type FnGetMesh3D = unsafe extern "C" fn(RawAddonHandle, *const OwpeFrameContext) -> OwpeMesh3DView;
+
+pub enum NativeDllMode {
+    SoftwareRgba(FnRender),
+    GpuMesh3D(FnGetMesh3D),
+}
 
 /// Dynamically loaded native `.dll` addon built against `owpe-sdk`.
 pub struct NativeDllAddon {
     _lib: Library,
     handle: RawAddonHandle,
     destroy_fn: FnDestroy,
-    render_fn: FnRender,
+    mode: NativeDllMode,
 }
 
 impl NativeDllAddon {
@@ -417,9 +423,16 @@ impl NativeDllAddon {
             let destroy_fn: FnDestroy = *lib
                 .get::<FnDestroy>(b"owpe_addon_destroy\0")
                 .map_err(|e| format!("Missing owpe_addon_destroy export: {e}"))?;
-            let render_fn: FnRender = *lib
-                .get::<FnRender>(b"owpe_addon_render\0")
-                .map_err(|e| format!("Missing owpe_addon_render export: {e}"))?;
+
+            let mode = if let Ok(sym) = lib.get::<FnGetMesh3D>(b"owpe_addon_get_mesh_3d\0") {
+                NativeDllMode::GpuMesh3D(*sym)
+            } else if let Ok(sym) = lib.get::<FnRender>(b"owpe_addon_render\0") {
+                NativeDllMode::SoftwareRgba(*sym)
+            } else {
+                return Err(
+                    "DLL must export either owpe_addon_get_mesh_3d or owpe_addon_render".into(),
+                );
+            };
 
             let handle = create_fn();
             if handle.is_null() {
@@ -430,19 +443,34 @@ impl NativeDllAddon {
                 _lib: lib,
                 handle,
                 destroy_fn,
-                render_fn,
+                mode,
             })
         }
     }
 
-    pub fn render(&mut self, ctx: &OwpeFrameContext, rgba_out: &mut [u8]) {
-        unsafe {
-            (self.render_fn)(
-                self.handle,
-                ctx as *const OwpeFrameContext,
-                rgba_out.as_mut_ptr(),
-                rgba_out.len(),
-            );
+    pub fn is_gpu_3d(&self) -> bool {
+        matches!(self.mode, NativeDllMode::GpuMesh3D(_))
+    }
+
+    pub fn render_rgba(&mut self, ctx: &OwpeFrameContext, rgba_out: &mut [u8]) {
+        if let NativeDllMode::SoftwareRgba(render_fn) = self.mode {
+            unsafe {
+                render_fn(
+                    self.handle,
+                    ctx as *const OwpeFrameContext,
+                    rgba_out.as_mut_ptr(),
+                    rgba_out.len(),
+                );
+            }
+        }
+    }
+
+    pub fn get_mesh_3d(&mut self, ctx: &OwpeFrameContext) -> Option<OwpeMesh3DView> {
+        if let NativeDllMode::GpuMesh3D(get_fn) = self.mode {
+            let view = unsafe { get_fn(self.handle, ctx as *const OwpeFrameContext) };
+            Some(view)
+        } else {
+            None
         }
     }
 }
