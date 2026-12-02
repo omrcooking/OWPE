@@ -19,7 +19,7 @@ use crate::dx12_engine::{
     mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y, palette_3d_colors,
     shader_index, AddonRuntimeSpec, VideoPipe, WorkerMsg,
 };
-use crate::osavm::NativeDllAddon;
+use crate::osavm::{NativeDllAddon, OwpeSecureVm};
 use crate::win32;
 
 const GL_VS_FULLSCREEN: &str = r#"#version 330 core
@@ -443,6 +443,9 @@ pub fn run_gl_worker(
     let mut media_dims: (u32, u32) = (0, 0);
     let mut video_pipe: Option<VideoPipe> = None;
     let mut addon_dll: Option<NativeDllAddon> = None;
+    let mut addon_vm: Option<OwpeSecureVm> = None;
+    let mut addon_prog: Option<glow::Program> = None;
+    let mut addon_uniforms: [f32; 4] = [0.0; 4];
     let mut dll_rgba_buf: Vec<u8> = Vec::new();
     let mut mesh_vao: Option<glow::VertexArray> = None;
     let mut mesh_vbo: Option<glow::Buffer> = None;
@@ -484,6 +487,11 @@ pub fn run_gl_worker(
             loaded_source = item.source.clone();
             video_pipe = None;
             addon_dll = None;
+            addon_vm = None;
+            if let Some(old_p) = addon_prog.take() {
+                unsafe { gl.delete_program(old_p); }
+            }
+            addon_uniforms = [0.0; 4];
             dll_rgba_buf.clear();
             media_dims = (0, 0);
             mesh_rev = 0;
@@ -531,6 +539,31 @@ pub fn run_gl_worker(
                                     media_dims = (dw, dh);
                                 }
                                 addon_dll = Some(dll);
+                            }
+                        }
+                        if addon_dll.is_none() {
+                            if let Some(sp) = spec.script_path.as_deref() {
+                                if let Ok(vm) = OwpeSecureVm::load_from_file(sp, &spec.permissions) {
+                                    addon_vm = Some(vm);
+                                }
+                            }
+                            if let Some(shp) = spec.shader_path.as_deref() {
+                                if let Ok(raw) = std::fs::read_to_string(shp) {
+                                    if shp
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("owsl"))
+                                        .unwrap_or(false)
+                                    {
+                                        if let Ok(compiled) = owpe_sl::compile_owsl(&raw) {
+                                            if let Ok(p) = unsafe {
+                                                compile_gl_program(&gl, GL_VS_FULLSCREEN, &compiled.glsl330)
+                                            } {
+                                                addon_prog = Some(p);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -657,6 +690,10 @@ pub fn run_gl_worker(
                         );
                     }
                 }
+            } else if let Some(vm) = addon_vm.as_ref() {
+                if let Ok(vals) = vm.eval_frame(sim_time, dt, params.speed, params.density, params.custom) {
+                    addon_uniforms = vals;
+                }
             }
         }
 
@@ -741,6 +778,21 @@ pub fn run_gl_worker(
                         gl.get_uniform_location(prog_media, "u_fit").as_ref(),
                         params.fit.as_u32() as i32,
                     );
+                } else if item.kind == WallpaperKind::Addon && addon_prog.is_some() {
+                    let p = addon_prog.unwrap();
+                    gl.use_program(Some(p));
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_time").as_ref(), sim_time);
+                    gl.uniform_2_f32(
+                        gl.get_uniform_location(p, "u_res").as_ref(),
+                        w_u32 as f32,
+                        h_u32 as f32,
+                    );
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_speed").as_ref(), params.speed);
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_density").as_ref(), params.density);
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon0").as_ref(), addon_uniforms[0]);
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon1").as_ref(), addon_uniforms[1]);
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon2").as_ref(), addon_uniforms[2]);
+                    gl.uniform_1_f32(gl.get_uniform_location(p, "u_addon3").as_ref(), addon_uniforms[3]);
                 } else {
                     gl.use_program(Some(prog_shader));
                     gl.uniform_1_f32(gl.get_uniform_location(prog_shader, "u_time").as_ref(), sim_time);

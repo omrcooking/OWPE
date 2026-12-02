@@ -1,0 +1,20 @@
+// Cross-API OWSL Shader — compiles via OWSL IR to DX12, DX11, OpenGL, and Vulkan!
+fn shade(uv: vec2) -> vec4 {
+    let aspect = vec2(res.x / max(res.y, 1.0), 1.0);
+    let p = (uv - vec2(0.5, 0.5)) * aspect;
+    let r = length(p);
+    let a = atan2(p.y, p.x);
+
+    let bg = vec3(0.086, 0.086, 0.078);
+    let fg = vec3(0.902, 0.886, 0.847);
+    let accent = vec3(0.851, 0.263, 0.149);
+
+    let rings = 10.0 + addon2 * 14.0;
+    let wave = sin(r * rings * 6.28318 - time * 1.8 + sin(a * 3.0 + addon1) * 0.35);
+    let line_mask = 1.0 - smoothstep(0.0, 0.14, abs(wave));
+
+    let core = exp(-r * 3.2) * addon0;
+    let col0 = mix(bg, fg, line_mask * 0.35);
+    let col = mix(col0, accent, clamp(core * 0.75 + line_mask * core * 0.5, 0.0, 1.0));
+    return vec4(col.x, col.y, col.z, 1.0);
+}

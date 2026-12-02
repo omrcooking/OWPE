@@ -560,16 +560,30 @@ pub fn run_dx11_worker(
                                 }
                             }
                             if let Some(shp) = spec.shader_path.as_deref() {
-                                if let Ok(user_hlsl) = std::fs::read_to_string(shp) {
-                                    let full = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
-                                    if let Ok(bc) = compile_hlsl_blob(&full, "ps_addon", "ps_5_0") {
-                                        let mut ps_out = None;
-                                        unsafe {
-                                            if device
-                                                .CreatePixelShader(&bc, None, Some(&mut ps_out))
-                                                .is_ok()
-                                            {
-                                                addon_ps = ps_out;
+                                if let Ok(raw_shader) = std::fs::read_to_string(shp) {
+                                    let user_hlsl = if shp
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("owsl"))
+                                        .unwrap_or(false)
+                                    {
+                                        owpe_sl::compile_owsl(&raw_shader)
+                                            .map(|c| c.hlsl)
+                                            .unwrap_or_default()
+                                    } else {
+                                        raw_shader
+                                    };
+                                    if !user_hlsl.is_empty() {
+                                        let full = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
+                                        if let Ok(bc) = compile_hlsl_blob(&full, "ps_addon", "ps_5_0") {
+                                            let mut ps_out = None;
+                                            unsafe {
+                                                if device
+                                                    .CreatePixelShader(&bc, None, Some(&mut ps_out))
+                                                    .is_ok()
+                                                {
+                                                    addon_ps = ps_out;
+                                                }
                                             }
                                         }
                                     }

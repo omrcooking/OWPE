@@ -264,6 +264,19 @@ pub fn install_owpe_package(archive_path: &Path) -> Result<InstalledAddon, Strin
         let _ = OwpeSecureVm::compile_only(&src, &installed.manifest.permissions)?;
     }
 
+    if let Some(shader_path) = installed.shader_path() {
+        if shader_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("owsl"))
+            .unwrap_or(false)
+        {
+            let src = fs::read_to_string(&shader_path)
+                .map_err(|e| format!("Cannot read OWSL shader: {e}"))?;
+            let _ = owpe_sl::compile_owsl(&src)?;
+        }
+    }
+
     Ok(installed)
 }
 

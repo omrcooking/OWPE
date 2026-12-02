@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "owpe-sdk", "addons/owpe_3d"]
+members = [".", "owpe-sdk", "owpe-sl", "addons/owpe_3d"]
 
 [package]
 name = "owpe"
@@ -11,6 +11,7 @@ description = "OWPE — Native DirectX 12 (siftx12) Open Wallpaper Engine for Wi
 [dependencies]
 siftx12 = { path = "../siftx12" }
 owpe-sdk = { path = "owpe-sdk" }
+owpe-sl = { path = "owpe-sl" }
 libloading = "0.8"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 glow = "0.16"

@@ -749,20 +749,34 @@ fn run_dx12_worker(
                                 }
                             }
                             if let Some(shader_path) = spec.shader_path.as_deref() {
-                                if let Ok(user_hlsl) = std::fs::read_to_string(shader_path) {
-                                    let full_hlsl = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
-                                    if let Ok(ps) = compile_hlsl(&full_hlsl, "ps_addon", ShaderStage::Pixel, false) {
-                                        if let Ok(desc) = GraphicsPipelineDesc::new(
-                                            &root_sig,
-                                            &vs_bytecode,
-                                            &[PixelFormat::R8G8B8A8Unorm],
-                                        ) {
-                                            let desc = desc
-                                                .with_pixel_shader(&ps)
-                                                .with_cull_mode(CullMode::None)
-                                                .with_topology_type(PrimitiveTopology::TriangleList);
-                                            if let Ok(pso) = device.create_graphics_pipeline(&desc) {
-                                                addon_pso = Some(pso);
+                                if let Ok(raw_shader) = std::fs::read_to_string(shader_path) {
+                                    let user_hlsl = if shader_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("owsl"))
+                                        .unwrap_or(false)
+                                    {
+                                        owpe_sl::compile_owsl(&raw_shader)
+                                            .map(|c| c.hlsl)
+                                            .unwrap_or_default()
+                                    } else {
+                                        raw_shader
+                                    };
+                                    if !user_hlsl.is_empty() {
+                                        let full_hlsl = format!("{ADDON_HLSL_PRELUDE}\n{user_hlsl}");
+                                        if let Ok(ps) = compile_hlsl(&full_hlsl, "ps_addon", ShaderStage::Pixel, false) {
+                                            if let Ok(desc) = GraphicsPipelineDesc::new(
+                                                &root_sig,
+                                                &vs_bytecode,
+                                                &[PixelFormat::R8G8B8A8Unorm],
+                                            ) {
+                                                let desc = desc
+                                                    .with_pixel_shader(&ps)
+                                                    .with_cull_mode(CullMode::None)
+                                                    .with_topology_type(PrimitiveTopology::TriangleList);
+                                                if let Ok(pso) = device.create_graphics_pipeline(&desc) {
+                                                    addon_pso = Some(pso);
+                                                }
                                             }
                                         }
                                     }

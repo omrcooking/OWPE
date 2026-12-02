@@ -1,0 +1,8 @@
+[package]
+name = "owpe-sl"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "OWSL — Minimal cross-API shader language & IR compiler (HLSL DX12/DX11, GLSL OpenGL, Vulkan GLSL/SPIR-V)"
+
+[dependencies]

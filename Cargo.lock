@@ -2298,6 +2298,7 @@ dependencies = [
  "image",
  "libloading 0.8.9",
  "owpe-sdk",
+ "owpe-sl",
  "rfd",
  "rhai",
  "serde",
@@ -2311,6 +2312,10 @@ dependencies = [
 
 [[package]]
 name = "owpe-sdk"
+version = "0.1.0"
+
+[[package]]
+name = "owpe-sl"
 version = "0.1.0"
 
 [[package]]
