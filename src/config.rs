@@ -115,6 +115,32 @@ pub struct MonitorAssignment {
     pub params: WallpaperParams,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsApi {
+    OpenGl,
+    Dx11,
+    Dx12,
+    Vulkan,
+}
+
+impl Default for GraphicsApi {
+    fn default() -> Self {
+        Self::Dx12
+    }
+}
+
+impl GraphicsApi {
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphicsApi::OpenGl => "OpenGL (önerilmez)",
+            GraphicsApi::Dx11 => "DX11 (önerilmez)",
+            GraphicsApi::Dx12 => "DX12 (Varsayılan)",
+            GraphicsApi::Vulkan => "Vulkan (Yüksek Performans)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     #[serde(default = "default_true")]
@@ -130,6 +156,8 @@ pub struct EngineSettings {
     pub addons_enabled: bool,
     #[serde(default)]
     pub addons_risk_accepted: bool,
+    #[serde(default)]
+    pub graphics_api: GraphicsApi,
 }
 
 fn default_true() -> bool {
@@ -148,6 +176,7 @@ impl Default for EngineSettings {
             span_all_monitors: false,
             addons_enabled: false,
             addons_risk_accepted: false,
+            graphics_api: GraphicsApi::Dx12,
         }
     }
 }

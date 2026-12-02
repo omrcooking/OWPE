@@ -5,7 +5,10 @@ mod dx12_engine;
 mod osavm;
 mod win32;
 
-use config::{AppState, FitMode, MonitorAssignment, WallpaperItem, WallpaperKind, WallpaperParams};
+use config::{
+    AppState, FitMode, GraphicsApi, MonitorAssignment, WallpaperItem, WallpaperKind,
+    WallpaperParams,
+};
 use dx12_engine::{AddonRuntimeSpec, Dx12Engine};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -270,6 +273,7 @@ struct OwpeApp {
     error_banner: Option<String>,
     show_addon_consent: bool,
     consent_checkbox: bool,
+    show_settings: bool,
     preview_time: f32,
     last_frame: Instant,
     tray_rx: Receiver<TrayAction>,
@@ -473,6 +477,7 @@ impl OwpeApp {
             error_banner,
             show_addon_consent: false,
             consent_checkbox: false,
+            show_settings: false,
             preview_time: 0.0,
             last_frame: Instant::now(),
             tray_rx,
@@ -846,7 +851,7 @@ impl OwpeApp {
                     );
 
                     // Flexible drag spacer
-                    let avail = (ui.available_width() - 420.0).max(20.0);
+                    let avail = (ui.available_width() - 500.0).max(20.0);
                     let (drag_rect, drag_resp) =
                         ui.allocate_exact_size(Vec2::new(avail, 44.0), Sense::click_and_drag());
                     if drag_resp.drag_started() {
@@ -964,6 +969,13 @@ impl OwpeApp {
                             if let Ok(eng) = self.engine.lock() {
                                 eng.set_all_paused(next || self.auto_paused.load(Ordering::SeqCst));
                             }
+                        }
+
+                        if ui
+                            .add(egui::Button::new(RichText::new("Settings").size(12.0)))
+                            .clicked()
+                        {
+                            self.show_settings = !self.show_settings;
                         }
 
                         if ui
@@ -1903,6 +1915,86 @@ impl eframe::App for OwpeApp {
         self.render_title_bar(ctx);
         self.render_inspector(ctx);
         self.render_main_stage(ctx);
+
+        // Settings Modal
+        if self.show_settings {
+            let mut open = self.show_settings;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(400.0, 290.0))
+                .frame(
+                    Frame::new()
+                        .fill(tokens::BG_SURFACE)
+                        .stroke(Stroke::new(1.5, tokens::INK_PRIMARY))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("GRAPHICS API")
+                            .size(11.0)
+                            .strong()
+                            .color(tokens::INK_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    for api in [
+                        GraphicsApi::OpenGl,
+                        GraphicsApi::Dx11,
+                        GraphicsApi::Dx12,
+                        GraphicsApi::Vulkan,
+                    ] {
+                        let selected = self.state.settings.graphics_api == api;
+                        let resp = ui.radio(selected, RichText::new(api.label()).size(13.0));
+                        if resp.clicked() && !selected {
+                            self.state.settings.graphics_api = api;
+                            let _ = self.state.save();
+                        }
+                        ui.add_space(3.0);
+                    }
+
+                    if self.state.settings.graphics_api != GraphicsApi::Dx12 {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Note: Current renderer runs on DirectX 12 (siftx12); \
+                                 preference is saved and falls back to DX12 until the selected backend is added.",
+                            )
+                            .size(11.0)
+                            .color(tokens::INK_MUTED),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Close")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(tokens::ACCENT_INK),
+                                    )
+                                    .fill(tokens::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                self.show_settings = false;
+                            }
+                        });
+                    });
+                });
+            if !open {
+                self.show_settings = false;
+            }
+        }
 
         // Explicit Risk Consent Modal before enabling Addons
         if self.show_addon_consent {
