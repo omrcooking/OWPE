@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod clock_overlay;
 mod config;
 mod dx11_engine;
 mod dx12_engine;
@@ -8,6 +9,7 @@ mod gl_engine;
 mod osavm;
 mod vulkan_engine;
 mod win32;
+mod workshop;
 
 use config::{
     AppState, FitMode, GraphicsApi, MonitorAssignment, WallpaperItem, WallpaperKind,
@@ -276,6 +278,10 @@ struct OwpeApp {
     show_addon_consent: bool,
     consent_checkbox: bool,
     show_settings: bool,
+    show_workshop: bool,
+    workshop_folders: Vec<std::path::PathBuf>,
+    workshop_items: Vec<workshop::WorkshopItem>,
+    workshop_search: String,
     preview_time: f32,
     last_frame: Instant,
     tray_rx: Receiver<TrayAction>,
@@ -483,6 +489,10 @@ impl OwpeApp {
             show_addon_consent: false,
             consent_checkbox: false,
             show_settings: false,
+            show_workshop: false,
+            workshop_folders: Vec::new(),
+            workshop_items: Vec::new(),
+            workshop_search: String::new(),
             preview_time: 0.0,
             last_frame: Instant::now(),
             tray_rx,
@@ -991,6 +1001,16 @@ impl OwpeApp {
                             .clicked()
                         {
                             self.show_settings = !self.show_settings;
+                        }
+
+                        if ui
+                            .add(egui::Button::new(RichText::new("Workshop").size(12.0)))
+                            .clicked()
+                        {
+                            let (folders, items) = workshop::scan_all_wallpaper_alive();
+                            self.workshop_folders = folders;
+                            self.workshop_items = items;
+                            self.show_workshop = true;
                         }
 
                         if ui
@@ -2048,6 +2068,186 @@ impl eframe::App for OwpeApp {
                 });
             if !open {
                 self.show_settings = false;
+            }
+        }
+
+        if self.show_workshop {
+            let mut open = true;
+            egui::Window::new("Wallpaper Alive · Steam Workshop")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(540.0)
+                .default_height(460.0)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    Frame::new()
+                        .fill(tokens::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("STEAM WORKSHOP (APPID 2003310)")
+                                .size(10.5)
+                                .monospace()
+                                .color(tokens::INK_MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(RichText::new("Browse Folder...").size(11.5)).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Select Steam Workshop Folder (e.g. 2003310)")
+                                    .pick_folder()
+                                {
+                                    self.workshop_items = workshop::scan_workshop_folder(&dir);
+                                    self.workshop_folders = vec![dir];
+                                }
+                            }
+                            if ui.button(RichText::new("Rescan").size(11.5)).clicked() {
+                                let (folders, items) = workshop::scan_all_wallpaper_alive();
+                                self.workshop_folders = folders;
+                                self.workshop_items = items;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.workshop_search)
+                            .hint_text("Search workshop wallpapers...")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(8.0);
+
+                    if self.workshop_items.is_empty() {
+                        Frame::new()
+                            .fill(tokens::BG_CANVAS)
+                            .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("No Wallpaper Alive workshop items found.")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(tokens::INK_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Subscribe to wallpapers in Wallpaper Alive on Steam, or click Browse Folder to select a workshop folder manually.",
+                                    )
+                                    .size(11.5)
+                                    .color(tokens::INK_SECONDARY),
+                                );
+                            });
+                    } else {
+                        let q = self.workshop_search.trim().to_lowercase();
+                        let mut import_req: Option<(workshop::WorkshopItem, bool)> = None;
+
+                        egui::ScrollArea::vertical()
+                            .max_height(310.0)
+                            .show(ui, |ui| {
+                                for wi in &self.workshop_items {
+                                    if !q.is_empty() && !wi.title.to_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    Frame::new()
+                                        .fill(tokens::BG_CANVAS)
+                                        .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&wi.title)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(tokens::INK_PRIMARY),
+                                                    );
+                                                    let kind_txt = match wi.kind {
+                                                        WallpaperKind::Video => "VIDEO",
+                                                        WallpaperKind::Image => "IMAGE",
+                                                        _ => "MEDIA",
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{kind_txt} · {} · #{}",
+                                                            wi.size_label, wi.workshop_id
+                                                        ))
+                                                        .size(10.5)
+                                                        .monospace()
+                                                        .color(tokens::INK_MUTED),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Apply")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(tokens::ACCENT_INK),
+                                                                )
+                                                                .fill(tokens::ACCENT),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            import_req = Some((wi.clone(), true));
+                                                        }
+                                                        if ui
+                                                            .button(RichText::new("Import").size(11.5))
+                                                            .clicked()
+                                                        {
+                                                            import_req = Some((wi.clone(), false));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+
+                        if let Some((wi, apply_now)) = import_req {
+                            match self.state.import_local_file(&wi.media_path) {
+                                Ok(mut item) => {
+                                    item.title = wi.title.clone();
+                                    item.subtitle = format!("Wallpaper Alive #{}", wi.workshop_id);
+                                    if let Some(existing) =
+                                        self.state.library.iter_mut().find(|w| w.id == item.id)
+                                    {
+                                        existing.title = item.title.clone();
+                                        existing.subtitle = item.subtitle.clone();
+                                    }
+                                    let _ = self.state.save();
+                                    self.selected_wallpaper_id = item.id;
+                                    self.error_banner = None;
+                                    if apply_now {
+                                        self.apply_selected();
+                                    }
+                                    self.show_workshop = false;
+                                }
+                                Err(e) => self.error_banner = Some(e),
+                            }
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                self.show_workshop = false;
+                            }
+                        });
+                    });
+                });
+            if !open {
+                self.show_workshop = false;
             }
         }
 

@@ -14,7 +14,8 @@ use eframe::egui::{
 };
 
 use exporter::{
-    export_owpe_package, load_project, save_project, send_to_owpe, ExportSceneStyle, StudioProject,
+    export_owpe_package, load_project, save_project, send_to_owpe, ClockOverlayConfig,
+    ExportSceneStyle, StudioProject,
 };
 use mesh::{
     build_primitive, default_object_color, load_gltf_file, load_obj_file, mat4_mul, mat4_translate,
@@ -45,6 +46,21 @@ mod tokens {
 }
 
 const PALETTE_NAMES: [&str; 5] = ["Obsidian", "Paper", "Slate", "Amber", "Moss"];
+const DATE_FORMATS: [&str; 4] = [
+    "DD MMM YYYY",
+    "YYYY-MM-DD",
+    "Weekday, DD MMM",
+    "DD.MM.YYYY",
+];
+const FONT_PRESETS: [(&str, &str); 7] = [
+    ("Bahnschrift", r"C:\Windows\Fonts\bahnschrift.ttf"),
+    ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
+    ("Georgia", r"C:\Windows\Fonts\georgia.ttf"),
+    ("Segoe UI Light", r"C:\Windows\Fonts\segoeuil.ttf"),
+    ("Impact", r"C:\Windows\Fonts\impact.ttf"),
+    ("Palatino", r"C:\Windows\Fonts\pala.ttf"),
+    ("Trebuchet", r"C:\Windows\Fonts\trebuc.ttf"),
+];
 
 struct StudioApp {
     title: String,
@@ -68,6 +84,11 @@ struct StudioApp {
     wireframe: bool,
     turntable: bool,
     started_at: Instant,
+
+    // Date & Clock overlay
+    clock: ClockOverlayConfig,
+    custom_font_path: String,
+    font_dirty: bool,
 
     // GPU renderer
     renderer: Option<Arc<Mutex<GlViewportRenderer>>>,
@@ -122,6 +143,9 @@ impl StudioApp {
             wireframe: false,
             turntable: true,
             started_at: Instant::now(),
+            clock: ClockOverlayConfig::default(),
+            custom_font_path: String::new(),
+            font_dirty: true,
             renderer,
             renderer_error,
             status_msg: None,
@@ -202,6 +226,50 @@ impl StudioApp {
         }
     }
 
+    fn active_font_path(&self) -> Option<std::path::PathBuf> {
+        if self.clock.font_name == "Custom" && !self.custom_font_path.is_empty() {
+            let p = std::path::PathBuf::from(&self.custom_font_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for (name, path) in FONT_PRESETS {
+            if name == self.clock.font_name {
+                let p = std::path::PathBuf::from(path);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let fallback = std::path::PathBuf::from(r"C:\Windows\Fonts\bahnschrift.ttf");
+        fallback.is_file().then_some(fallback)
+    }
+
+    fn load_custom_font(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Load Custom Font (.ttf / .otf)")
+            .add_filter("Font Files (TTF, OTF)", &["ttf", "otf"])
+            .pick_file()
+        else {
+            return;
+        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            if ab_glyph::FontVec::try_from_vec(bytes).is_ok() {
+                self.custom_font_path = path.to_string_lossy().to_string();
+                self.clock.font_name = "Custom".to_string();
+                self.clock.enabled = true;
+                self.font_dirty = true;
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("font");
+                self.status_msg = Some((format!("Loaded custom font '{fname}'."), false));
+            } else {
+                self.status_msg = Some(("Invalid or unsupported .ttf/.otf font file.".into(), true));
+            }
+        }
+    }
+
     fn current_export_style(&self) -> ExportSceneStyle {
         let base_color = self
             .selected_id
@@ -217,12 +285,20 @@ impl StudioApp {
             spin_speed: self.spin_speed,
             bob_amp: self.bob_amp,
             audio_react: self.audio_react,
+            clock: self.clock.clone(),
         }
     }
 
     fn send_to_desktop(&mut self) {
         let style = self.current_export_style();
-        match send_to_owpe(&self.title, &self.author, &self.objects, &style) {
+        let font_src = self.active_font_path();
+        match send_to_owpe(
+            &self.title,
+            &self.author,
+            &self.objects,
+            &style,
+            font_src.as_deref(),
+        ) {
             Ok(msg) => self.status_msg = Some((msg, false)),
             Err(e) => self.status_msg = Some((e, true)),
         }
@@ -269,7 +345,15 @@ impl StudioApp {
         };
 
         let style = self.current_export_style();
-        match export_owpe_package(&self.title, &self.author, &self.objects, &style, &path) {
+        let font_src = self.active_font_path();
+        match export_owpe_package(
+            &self.title,
+            &self.author,
+            &self.objects,
+            &style,
+            font_src.as_deref(),
+            &path,
+        ) {
             Ok(note) => {
                 self.status_msg = Some((format!("Exported {} — {note}", path.display()), false));
             }
@@ -321,6 +405,8 @@ impl StudioApp {
             audio_react: self.audio_react,
             show_grid: self.show_grid,
             turntable: self.turntable,
+            clock: self.clock.clone(),
+            custom_font_path: self.custom_font_path.clone(),
             objects: self.objects.clone(),
         };
         match save_project(&proj, &path) {
@@ -351,6 +437,9 @@ impl StudioApp {
                 self.audio_react = proj.audio_react;
                 self.show_grid = proj.show_grid;
                 self.turntable = proj.turntable;
+                self.clock = proj.clock;
+                self.custom_font_path = proj.custom_font_path;
+                self.font_dirty = true;
                 self.next_id = proj.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
                 self.selected_id = proj.objects.first().map(|o| o.id);
                 self.objects = proj.objects;
@@ -750,6 +839,111 @@ impl StudioApp {
                     ui.separator();
                     ui.add_space(12.0);
 
+                    section_header(ui, "DATE & CLOCK");
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.clock.enabled, "Show Date & Clock Overlay");
+                    if self.clock.enabled {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.clock.show_time, "Time");
+                            ui.checkbox(&mut self.clock.show_date, "Date");
+                        });
+
+                        if self.clock.show_date {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Date Format").size(11.0).color(tokens::INK_MUTED));
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for fmt in DATE_FORMATS {
+                                    let active = self.clock.date_format == fmt;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(fmt).size(10.5).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    tokens::INK_PRIMARY
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                tokens::INK_PRIMARY
+                                            } else {
+                                                tokens::BG_CANVAS
+                                            })
+                                            .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                                            .corner_radius(CornerRadius::same(2)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.clock.date_format = fmt.to_string();
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Font Family").size(11.0).color(tokens::INK_MUTED));
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (fname, _) in FONT_PRESETS {
+                                let active = self.clock.font_name == fname;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fname).size(10.5).color(if active {
+                                                Color32::WHITE
+                                            } else {
+                                                tokens::INK_PRIMARY
+                                            }),
+                                        )
+                                        .fill(if active {
+                                            tokens::INK_PRIMARY
+                                        } else {
+                                            tokens::BG_CANVAS
+                                        })
+                                        .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
+                                        .corner_radius(CornerRadius::same(2)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.clock.font_name = fname.to_string();
+                                    self.font_dirty = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if subtle_button(ui, "Load Font (.ttf / .otf)").clicked() {
+                                self.load_custom_font();
+                            }
+                            if self.clock.font_name == "Custom" && !self.custom_font_path.is_empty() {
+                                let fname = std::path::Path::new(&self.custom_font_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Custom");
+                                ui.label(
+                                    RichText::new(fname)
+                                        .family(FontFamily::Monospace)
+                                        .size(10.0)
+                                        .color(tokens::ACCENT),
+                                );
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        braun_slider(ui, "Font Size", &mut self.clock.font_size, 18.0..=120.0);
+                        ui.add_space(4.0);
+                        braun_slider(ui, "Pos X", &mut self.clock.pos_x, 0.08..=0.92);
+                        ui.add_space(4.0);
+                        braun_slider(ui, "Pos Y", &mut self.clock.pos_y, 0.08..=0.92);
+                        ui.add_space(6.0);
+                        color_picker_row(ui, "Text Color", &mut self.clock.color);
+                    }
+
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
                     section_header(ui, "EXPORT WALLPAPER");
                     ui.add_space(8.0);
                     ui.label(RichText::new("Wallpaper Title").size(11.0).color(tokens::INK_MUTED));
@@ -920,6 +1114,56 @@ impl StudioApp {
                     );
                 }
 
+                // Live Date & Clock overlay preview
+                if self.clock.enabled && (self.clock.show_time || self.clock.show_date) {
+                    let (time_str, date_str) = format_local_datetime(&self.clock.date_format);
+                    let col = Color32::from_rgb(
+                        (self.clock.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (self.clock.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (self.clock.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    );
+                    let anchor = Pos2::new(
+                        rect.left() + rect.width() * self.clock.pos_x,
+                        rect.top() + rect.height() * self.clock.pos_y,
+                    );
+                    let family = FontFamily::Name("clock_preview".into());
+                    let scale = (rect.height() / 720.0).clamp(0.55, 1.2);
+                    let sz = self.clock.font_size * scale;
+
+                    if self.clock.show_time && self.clock.show_date {
+                        ui.painter().text(
+                            Pos2::new(anchor.x, anchor.y - sz * 0.34),
+                            Align2::CENTER_CENTER,
+                            &time_str,
+                            FontId::new(sz, family.clone()),
+                            col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(anchor.x, anchor.y + sz * 0.48),
+                            Align2::CENTER_CENTER,
+                            &date_str,
+                            FontId::new((sz * 0.38).max(12.0), family),
+                            col,
+                        );
+                    } else if self.clock.show_time {
+                        ui.painter().text(
+                            anchor,
+                            Align2::CENTER_CENTER,
+                            &time_str,
+                            FontId::new(sz, family),
+                            col,
+                        );
+                    } else {
+                        ui.painter().text(
+                            anchor,
+                            Align2::CENTER_CENTER,
+                            &date_str,
+                            FontId::new((sz * 0.65).max(14.0), family),
+                            col,
+                        );
+                    }
+                }
+
                 // Bottom status toast if present
                 if let Some((msg, is_err)) = &self.status_msg {
                     let toast_rect = Rect::from_min_max(
@@ -954,6 +1198,11 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.font_dirty {
+            self.font_dirty = false;
+            apply_clock_preview_font(ctx, self.active_font_path().as_deref());
+        }
+
         self.render_title_bar(ctx);
         self.render_outliner(ctx);
         self.render_inspector(ctx);
@@ -961,6 +1210,8 @@ impl eframe::App for StudioApp {
 
         if self.turntable {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.clock.enabled {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 }
@@ -1133,6 +1384,58 @@ fn configure_fonts(ctx: &egui::Context) {
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "studio_mono".into());
     }
     ctx.set_fonts(fonts);
+}
+
+fn apply_clock_preview_font(ctx: &egui::Context, font_path: Option<&std::path::Path>) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\bahnschrift.ttf") {
+        fonts.font_data.insert("studio_sans".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "studio_sans".into());
+    }
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
+        fonts.font_data.insert("studio_mono".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "studio_mono".into());
+    }
+    if let Some(p) = font_path {
+        if let Ok(bytes) = std::fs::read(p) {
+            fonts.font_data.insert("clock_preview_data".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .insert(FontFamily::Name("clock_preview".into()), vec!["clock_preview_data".into(), "studio_sans".into()]);
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("clock_preview".into()), vec!["studio_sans".into()]);
+    ctx.set_fonts(fonts);
+}
+
+fn format_local_datetime(date_format: &str) -> (String, String) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let time_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let mon = MONTHS.get((st.wMonth as usize).saturating_sub(1)).copied().unwrap_or("Jan");
+    let wday = WEEKDAYS.get(st.wDayOfWeek as usize).copied().unwrap_or("");
+    let date_str = match date_format {
+        "YYYY-MM-DD" => format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
+        "Weekday, DD MMM" => format!("{wday}, {:02} {mon}", st.wDay),
+        "DD.MM.YYYY" => format!("{:02}.{:02}.{:04}", st.wDay, st.wMonth, st.wYear),
+        _ => format!("{:02} {mon} {:04}", st.wDay, st.wYear),
+    };
+    (time_str, date_str)
 }
 
 fn configure_theme(ctx: &egui::Context) {

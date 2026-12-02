@@ -15,6 +15,7 @@ use siftx12::{
     compile_hlsl,
 };
 
+use crate::clock_overlay::{ClockOverlayConfig, ClockOverlayHandle};
 use crate::config::{GraphicsApi, WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx11_engine;
 use crate::gl_engine;
@@ -135,6 +136,8 @@ pub(crate) struct SceneStyle {
     pub bob_amp: f32,
     #[serde(default = "default_true_b")]
     pub audio_react: bool,
+    #[serde(default)]
+    pub clock: ClockOverlayConfig,
 }
 
 fn default_rim() -> f32 {
@@ -270,17 +273,37 @@ impl WorkerHandle {
 
 pub struct Dx12Engine {
     workers: HashMap<String, WorkerHandle>,
+    clock_overlays: HashMap<String, ClockOverlayHandle>,
 }
 
 impl Dx12Engine {
     pub fn new() -> Self {
         Self {
             workers: HashMap::new(),
+            clock_overlays: HashMap::new(),
         }
     }
 
     pub fn active_count(&self) -> usize {
         self.workers.len()
+    }
+
+    fn sync_clock_overlay(&mut self, target: &str, rect: (i32, i32, i32, i32), asset_path: &str) {
+        if let Some(old) = self.clock_overlays.remove(target) {
+            old.stop();
+        }
+        if let Some(st) = load_scene_style(asset_path) {
+            if st.clock.enabled {
+                let addon_root = std::path::Path::new(asset_path)
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(PathBuf::from);
+                self.clock_overlays.insert(
+                    target.to_string(),
+                    ClockOverlayHandle::spawn(rect, st.clock, addon_root),
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,14 +329,23 @@ impl Dx12Engine {
                 if let Some(w) = self.workers.remove(&k) {
                     w.stop();
                 }
+                if let Some(c) = self.clock_overlays.remove(&k) {
+                    c.stop();
+                }
             }
-        } else if let Some(w) = self.workers.remove("span") {
-            w.stop();
+        } else {
+            if let Some(w) = self.workers.remove("span") {
+                w.stop();
+            }
+            if let Some(c) = self.clock_overlays.remove("span") {
+                c.stop();
+            }
         }
 
         // If backend Graphics API changed, stop old worker and recreate on new API
         if let Some(existing) = self.workers.get(target) {
             if existing.api == api {
+                let asset_for_clock = params.asset_path.clone();
                 let _ = existing.tx.send(WorkerMsg::Update {
                     item,
                     params,
@@ -321,12 +353,15 @@ impl Dx12Engine {
                     addon,
                 });
                 let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
+                self.sync_clock_overlay(target, rect, &asset_for_clock);
                 return Ok(());
             }
             if let Some(old) = self.workers.remove(target) {
                 old.stop();
             }
         }
+
+        let asset_for_clock = params.asset_path.clone();
 
         let (tx, rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
@@ -360,6 +395,7 @@ impl Dx12Engine {
                         join: Some(join),
                     },
                 );
+                self.sync_clock_overlay(target, rect, &asset_for_clock);
                 Ok(())
             }
             Ok(Err(err)) => {
@@ -395,6 +431,9 @@ impl Dx12Engine {
     }
 
     pub fn stop_target(&mut self, target: &str) {
+        if let Some(c) = self.clock_overlays.remove(target) {
+            c.stop();
+        }
         if let Some(w) = self.workers.remove(target) {
             w.stop();
         }
@@ -404,6 +443,9 @@ impl Dx12Engine {
     }
 
     pub fn stop_all(&mut self) {
+        for (_, c) in self.clock_overlays.drain() {
+            c.stop();
+        }
         for (_, w) in self.workers.drain() {
             w.stop();
         }

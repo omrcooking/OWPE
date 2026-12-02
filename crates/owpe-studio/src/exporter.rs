@@ -23,6 +23,66 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClockOverlayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_date: bool,
+    #[serde(default = "default_true")]
+    pub show_time: bool,
+    #[serde(default = "default_date_format")]
+    pub date_format: String,
+    #[serde(default = "default_font_name")]
+    pub font_name: String,
+    #[serde(default)]
+    pub font_file: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_pos_x")]
+    pub pos_x: f32,
+    #[serde(default = "default_pos_y")]
+    pub pos_y: f32,
+    #[serde(default = "default_clock_color")]
+    pub color: [f32; 3],
+}
+
+fn default_date_format() -> String {
+    "DD MMM YYYY".to_string()
+}
+fn default_font_name() -> String {
+    "Bahnschrift".to_string()
+}
+fn default_font_size() -> f32 {
+    44.0
+}
+fn default_pos_x() -> f32 {
+    0.5
+}
+fn default_pos_y() -> f32 {
+    0.16
+}
+fn default_clock_color() -> [f32; 3] {
+    [0.95, 0.94, 0.91]
+}
+
+impl Default for ClockOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_date: true,
+            show_time: true,
+            date_format: default_date_format(),
+            font_name: default_font_name(),
+            font_file: String::new(),
+            font_size: default_font_size(),
+            pos_x: default_pos_x(),
+            pos_y: default_pos_y(),
+            color: default_clock_color(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExportSceneStyle {
     pub bg_color: [f32; 3],
     pub base_color: [f32; 3],
@@ -31,6 +91,8 @@ pub struct ExportSceneStyle {
     pub spin_speed: f32,
     pub bob_amp: f32,
     pub audio_react: bool,
+    #[serde(default)]
+    pub clock: ClockOverlayConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +113,10 @@ pub struct StudioProject {
     pub audio_react: bool,
     pub show_grid: bool,
     pub turntable: bool,
+    #[serde(default)]
+    pub clock: ClockOverlayConfig,
+    #[serde(default)]
+    pub custom_font_path: String,
     pub objects: Vec<SceneObject>,
 }
 
@@ -87,16 +153,38 @@ fn find_sibling_file(filename: &str) -> Option<PathBuf> {
 }
 
 /// Exports the current 3D scene as an `.owpe` live wallpaper package ready for OWPE,
-/// including `Content/scene.obj`, `Content/scene.json` (colors & animation), and `Content/owpe_3d.dll`.
+/// including `Content/scene.obj`, `Content/scene.json` (colors, animation, clock/font), and `Content/owpe_3d.dll`.
 pub fn export_owpe_package(
     title: &str,
     author: &str,
     objects: &[SceneObject],
     style: &ExportSceneStyle,
+    font_source: Option<&Path>,
     output_path: &Path,
 ) -> Result<String, String> {
     let obj_source = bake_scene_to_obj(objects)?;
-    let style_json = serde_json::to_string_pretty(style)
+    let mut style_to_write = style.clone();
+    let mut bundled_font: Option<(String, Vec<u8>)> = None;
+
+    if style_to_write.clock.enabled {
+        if let Some(fp) = font_source {
+            if fp.is_file() {
+                if let Ok(bytes) = fs::read(fp) {
+                    let ext = fp
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .filter(|e| e == "ttf" || e == "otf")
+                        .unwrap_or_else(|| "ttf".to_string());
+                    let rel = format!("Content/font.{ext}");
+                    style_to_write.clock.font_file = rel.clone();
+                    bundled_font = Some((rel, bytes));
+                }
+            }
+        }
+    }
+
+    let style_json = serde_json::to_string_pretty(&style_to_write)
         .map_err(|e| format!("Failed to serialize scene style: {e}"))?;
     let dll_path = find_sibling_file("owpe_3d.dll");
 
@@ -172,6 +260,13 @@ pub fn export_owpe_package(
     zip.write_all(style_json.as_bytes())
         .map_err(|e| format!("ZIP write error (scene.json): {e}"))?;
 
+    if let Some((font_rel, font_bytes)) = bundled_font {
+        zip.start_file(&font_rel, opts)
+            .map_err(|e| format!("ZIP write error ({font_rel}): {e}"))?;
+        zip.write_all(&font_bytes)
+            .map_err(|e| format!("ZIP write error ({font_rel}): {e}"))?;
+    }
+
     let note = if let Some(dll) = dll_path {
         let bytes = fs::read(&dll)
             .map_err(|e| format!("Failed to read owpe_3d.dll ({}): {e}", dll.display()))?;
@@ -196,6 +291,7 @@ pub fn send_to_owpe(
     author: &str,
     objects: &[SceneObject],
     style: &ExportSceneStyle,
+    font_source: Option<&Path>,
 ) -> Result<String, String> {
     let base = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -215,7 +311,7 @@ pub fn send_to_owpe(
         if slug.is_empty() { "studio_scene" } else { &slug }
     );
     let out_path = base.join(&filename);
-    export_owpe_package(title, author, objects, style, &out_path)?;
+    export_owpe_package(title, author, objects, style, font_source, &out_path)?;
 
     if let Some(owpe_exe) = find_sibling_file("owpe.exe") {
         let _ = Command::new(&owpe_exe).spawn();

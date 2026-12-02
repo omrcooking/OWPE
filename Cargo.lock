@@ -2407,6 +2407,7 @@ dependencies = [
 name = "owpe"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "dirs",
  "eframe",
  "image",
@@ -2456,6 +2457,7 @@ dependencies = [
 name = "owpe-studio"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "dirs",
  "eframe",
  "glow",
@@ -2465,6 +2467,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "windows",
  "winresource",
  "zip",
 ]
