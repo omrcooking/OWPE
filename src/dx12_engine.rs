@@ -272,15 +272,20 @@ fn run_dx12_worker(
         let cmd_list = device.create_command_list(CommandListType::Direct, &allocator)?;
         let fence = device.create_fence(0)?;
 
-        let sc_desc = SwapChainDesc::new(w_u32, h_u32, 2)?;
+        let sc_desc = SwapChainDesc::new(w_u32, h_u32, 3)?;
         // SAFETY: `hwnd` is a live Win32 window created on this thread and destroyed only after
         // `swap_chain` is dropped at the end of `run_dx12_worker`.
         let swap_chain = unsafe { SwapChain::new_for_hwnd(&factory, &queue, hwnd, &sc_desc)? };
 
-        let rtv_heap = device.create_descriptor_heap(DescriptorHeapType::Rtv, 2, false)?;
-        let back_buffers = [swap_chain.back_buffer(0)?, swap_chain.back_buffer(1)?];
+        let rtv_heap = device.create_descriptor_heap(DescriptorHeapType::Rtv, 3, false)?;
+        let back_buffers = [
+            swap_chain.back_buffer(0)?,
+            swap_chain.back_buffer(1)?,
+            swap_chain.back_buffer(2)?,
+        ];
         device.create_render_target_view_raw(&back_buffers[0], rtv_heap.cpu_handle(0)?)?;
         device.create_render_target_view_raw(&back_buffers[1], rtv_heap.cpu_handle(1)?)?;
+        device.create_render_target_view_raw(&back_buffers[2], rtv_heap.cpu_handle(2)?)?;
 
         let vs = compile_hlsl(HLSL_SOURCE, "vs_main", ShaderStage::Vertex, false)?;
         let ps_shader = compile_hlsl(HLSL_SOURCE, "ps_shader", ShaderStage::Pixel, false)?;
@@ -513,7 +518,7 @@ fn run_dx12_worker(
                 rec.finish()?;
             }
             queue.execute(&[&cmd_list])?;
-            swap_chain.present(if fps >= 55 { 1 } else { 0 })?;
+            swap_chain.present(1)?;
             fence.flush_queue(&queue)?;
             Ok(())
         })();
