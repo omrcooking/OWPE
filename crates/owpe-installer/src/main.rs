@@ -9,8 +9,7 @@ use std::thread;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Layout,
-    Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, ViewportBuilder,
-    ViewportCommand,
+    Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
 
 use install::{has_embedded_payload, run_install, run_uninstall, InstallOptions, APP_VERSION};
@@ -91,17 +90,15 @@ impl SetupApp {
         self.opts.install_dir = PathBuf::from(self.dir_input.trim());
         self.step = Step::Running;
         let prog = Arc::clone(&self.progress);
-        {
-            if let Ok(mut p) = prog.lock() {
-                p.fraction = 0.02;
-                p.message = if self.uninstall_mode {
-                    "Preparing uninstall...".into()
-                } else {
-                    "Preparing installation...".into()
-                };
-                p.finished = false;
-                p.error = None;
-            }
+        if let Ok(mut p) = prog.lock() {
+            p.fraction = 0.02;
+            p.message = if self.uninstall_mode {
+                "Preparing uninstall...".into()
+            } else {
+                "Preparing installation...".into()
+            };
+            p.finished = false;
+            p.error = None;
         }
 
         let opts = self.opts.clone();
@@ -142,11 +139,7 @@ impl SetupApp {
 impl eframe::App for SetupApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.step == Step::Running {
-            let done = self
-                .progress
-                .lock()
-                .map(|p| p.finished)
-                .unwrap_or(false);
+            let done = self.progress.lock().map(|p| p.finished).unwrap_or(false);
             if done {
                 self.step = Step::Done;
             } else {
@@ -154,46 +147,75 @@ impl eframe::App for SetupApp {
             }
         }
 
-        // Left dark architectural rail
+        // Full-width top custom title bar with proper drag region
+        egui::TopBottomPanel::top("setup_titlebar")
+            .exact_height(40.0)
+            .frame(
+                Frame::new()
+                    .fill(tokens::BG_SURFACE)
+                    .inner_margin(Margin::symmetric(14, 0))
+                    .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE)),
+            )
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                let controls_w = 72.0;
+                let drag_rect = Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new((bar_rect.right() - controls_w).max(bar_rect.left()), bar_rect.bottom()),
+                );
+                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
+                if drag_resp.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                ui.horizontal_centered(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(dot, 1.0, tokens::ACCENT);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("OWPE SETUP")
+                            .size(12.5)
+                            .strong()
+                            .color(tokens::INK_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{APP_VERSION}"))
+                            .family(FontFamily::Monospace)
+                            .size(10.5)
+                            .color(tokens::INK_MUTED),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if draw_window_btn(ui, true) {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        ui.add_space(4.0);
+                        if draw_window_btn(ui, false) {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                    });
+                });
+            });
+
+        // Left dark architectural step rail (guaranteed width)
         egui::SidePanel::left("setup_rail")
-            .exact_width(188.0)
+            .default_width(184.0)
+            .width_range(184.0..=184.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(tokens::BG_SIDE)
-                    .inner_margin(Margin::same(22)),
+                    .inner_margin(Margin::same(20)),
             )
             .show(ctx, |ui| {
-                // Drag handle across rail top
-                let drag = ui.interact(
-                    Rect::from_min_size(ui.cursor().min, Vec2::new(144.0, 44.0)),
-                    ui.id().with("rail_drag"),
-                    Sense::drag(),
-                );
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                    ui.painter().rect_filled(dot, 2.0, tokens::ACCENT);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("OWPE")
-                            .size(16.0)
-                            .strong()
-                            .color(tokens::INK_ON_DARK),
-                    );
-                });
-                ui.add_space(2.0);
+                ui.set_min_width(144.0);
                 ui.label(
-                    RichText::new(format!("SETUP v{APP_VERSION}"))
+                    RichText::new("INSTALLATION STEPS")
                         .family(FontFamily::Monospace)
-                        .size(10.5)
+                        .size(9.5)
                         .color(tokens::INK_MUTED),
                 );
-
-                ui.add_space(34.0);
+                ui.add_space(18.0);
 
                 let labels = if self.uninstall_mode {
                     [("01", "Confirm"), ("02", "Removing"), ("03", "Complete")]
@@ -239,7 +261,7 @@ impl eframe::App for SetupApp {
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     let mode_txt = if has_embedded_payload() {
-                        "STANDALONE PACKAGE"
+                        "STANDALONE SETUP"
                     } else {
                         "LOCAL BUILD MODE"
                     };
@@ -249,8 +271,9 @@ impl eframe::App for SetupApp {
                             .size(9.5)
                             .color(tokens::INK_MUTED),
                     );
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("MIT LICENSE · WINDOWS")
+                        RichText::new("MIT · WINDOWS X64")
                             .family(FontFamily::Monospace)
                             .size(9.5)
                             .color(tokens::INK_MUTED),
@@ -265,31 +288,10 @@ impl eframe::App for SetupApp {
                     .fill(tokens::BG_CANVAS)
                     .inner_margin(Margin::same(24)),
             )
-            .show(ctx, |ui| {
-                // Top drag + close row
-                ui.horizontal(|ui| {
-                    let drag = ui.interact(
-                        Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width() - 36.0, 24.0)),
-                        ui.id().with("top_drag"),
-                        Sense::drag(),
-                    );
-                    if drag.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_close_btn(ui) {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                match self.step {
-                    Step::Options => self.render_options(ui),
-                    Step::Running => self.render_running(ui),
-                    Step::Done => self.render_done(ui, ctx),
-                }
+            .show(ctx, |ui| match self.step {
+                Step::Options => self.render_options(ui),
+                Step::Running => self.render_running(ui),
+                Step::Done => self.render_done(ui, ctx),
             });
     }
 }
@@ -299,15 +301,17 @@ impl SetupApp {
         if self.uninstall_mode {
             ui.label(
                 RichText::new("Uninstall OWPE")
-                    .size(24.0)
+                    .size(22.0)
                     .strong()
                     .color(tokens::INK_PRIMARY),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("This will stop OWPE, remove shortcuts, clean registry entries, and delete installed binaries.")
-                    .size(12.5)
-                    .color(tokens::INK_SECONDARY),
+                RichText::new(
+                    "This stops OWPE, removes shortcuts and registry entries, and deletes installed files.",
+                )
+                .size(12.0)
+                .color(tokens::INK_SECONDARY),
             );
             ui.add_space(16.0);
             Frame::new()
@@ -315,53 +319,70 @@ impl SetupApp {
                 .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(
                         RichText::new("INSTALL LOCATION")
                             .family(FontFamily::Monospace)
                             .size(10.0)
                             .color(tokens::INK_MUTED),
                     );
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(&self.dir_input)
                             .family(FontFamily::Monospace)
-                            .size(12.0)
+                            .size(11.5)
                             .color(tokens::INK_PRIMARY),
                     );
                 });
         } else {
             ui.label(
                 RichText::new("Install OWPE")
-                    .size(24.0)
+                    .size(22.0)
                     .strong()
                     .color(tokens::INK_PRIMARY),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Native DirectX 12 & Vulkan live wallpaper engine and 3D scene studio.")
-                    .size(12.5)
-                    .color(tokens::INK_SECONDARY),
+                RichText::new(
+                    "Native DirectX 12 & Vulkan live wallpaper engine and 3D scene studio.",
+                )
+                .size(12.0)
+                .color(tokens::INK_SECONDARY),
             );
 
             ui.add_space(18.0);
             ui.label(
                 RichText::new("DESTINATION FOLDER")
                     .family(FontFamily::Monospace)
-                    .size(10.5)
+                    .size(10.0)
                     .color(tokens::INK_MUTED),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+
+            let row_w = ui.available_width();
+            let btn_w = 84.0;
+            let gap = 8.0;
+            let input_w = (row_w - btn_w - gap).max(160.0);
+
             ui.horizontal(|ui| {
-                ui.add(
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_sized(
+                    Vec2::new(input_w, 30.0),
                     egui::TextEdit::singleline(&mut self.dir_input)
-                        .desired_width(ui.available_width() - 88.0),
+                        .vertical_align(Align::Center)
+                        .margin(Margin::symmetric(8, 6)),
                 );
                 if ui
                     .add_sized(
-                        Vec2::new(78.0, 26.0),
-                        egui::Button::new(RichText::new("Browse").size(11.5).color(tokens::INK_PRIMARY))
-                            .fill(tokens::BG_SURFACE)
-                            .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
-                            .corner_radius(CornerRadius::same(2)),
+                        Vec2::new(btn_w, 30.0),
+                        egui::Button::new(
+                            RichText::new("Browse")
+                                .size(12.0)
+                                .color(tokens::INK_PRIMARY),
+                        )
+                        .fill(tokens::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, tokens::BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(2)),
                     )
                     .clicked()
                 {
@@ -378,30 +399,33 @@ impl SetupApp {
             ui.label(
                 RichText::new("COMPONENTS & SHORTCUTS")
                     .family(FontFamily::Monospace)
-                    .size(10.5)
+                    .size(10.0)
                     .color(tokens::INK_MUTED),
             );
             ui.add_space(6.0);
+
             Frame::new()
                 .fill(tokens::BG_SURFACE)
                 .stroke(Stroke::new(1.0, tokens::BORDER_HAIRLINE))
-                .inner_margin(Margin::same(12))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.checkbox(
                         &mut self.opts.install_studio,
                         RichText::new("Install OWPE Studio (3D Scene Editor)").size(12.5),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.opts.desktop_shortcuts,
                         RichText::new("Create Desktop shortcuts").size(12.5),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.opts.start_menu_shortcuts,
                         RichText::new("Create Start Menu entries").size(12.5),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.opts.start_with_windows,
                         RichText::new("Start OWPE automatically with Windows").size(12.5),
@@ -410,30 +434,28 @@ impl SetupApp {
         }
 
         ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
-            ui.horizontal(|ui| {
-                let btn_label = if self.uninstall_mode {
-                    "Uninstall Now"
-                } else {
-                    "Install OWPE"
-                };
-                if ui
-                    .add_sized(
-                        Vec2::new(136.0, 34.0),
-                        egui::Button::new(
-                            RichText::new(btn_label)
-                                .size(12.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(tokens::ACCENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(2)),
+            let btn_label = if self.uninstall_mode {
+                "Uninstall Now"
+            } else {
+                "Install OWPE"
+            };
+            if ui
+                .add_sized(
+                    Vec2::new(142.0, 34.0),
+                    egui::Button::new(
+                        RichText::new(btn_label)
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::WHITE),
                     )
-                    .clicked()
-                {
-                    self.start_operation();
-                }
-            });
+                    .fill(tokens::ACCENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(2)),
+                )
+                .clicked()
+            {
+                self.start_operation();
+            }
         });
     }
 
@@ -450,7 +472,7 @@ impl SetupApp {
             } else {
                 "Installing OWPE..."
             })
-            .size(24.0)
+            .size(22.0)
             .strong()
             .color(tokens::INK_PRIMARY),
         );
@@ -488,7 +510,7 @@ impl SetupApp {
         if let Some(e) = err {
             ui.label(
                 RichText::new("Operation Failed")
-                    .size(24.0)
+                    .size(22.0)
                     .strong()
                     .color(tokens::ERROR),
             );
@@ -498,6 +520,7 @@ impl SetupApp {
                 .stroke(Stroke::new(1.0, tokens::ERROR))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(RichText::new(e).size(12.0).color(tokens::ERROR));
                 });
         } else {
@@ -507,7 +530,7 @@ impl SetupApp {
                 } else {
                     "OWPE Installed"
                 })
-                .size(24.0)
+                .size(22.0)
                 .strong()
                 .color(tokens::SUCCESS),
             );
@@ -518,7 +541,7 @@ impl SetupApp {
                 } else {
                     "OWPE is ready on your system. You can launch it now or from the Start Menu."
                 })
-                .size(12.5)
+                .size(12.0)
                 .color(tokens::INK_SECONDARY),
             );
 
@@ -534,7 +557,7 @@ impl SetupApp {
         ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
             if ui
                 .add_sized(
-                    Vec2::new(120.0, 34.0),
+                    Vec2::new(124.0, 34.0),
                     egui::Button::new(
                         RichText::new("Finish")
                             .size(12.5)
@@ -559,21 +582,33 @@ impl SetupApp {
     }
 }
 
-fn draw_close_btn(ui: &mut egui::Ui) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+fn draw_window_btn(ui: &mut egui::Ui, is_close: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 24.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, 2.0, tokens::ACCENT);
+        p.rect_filled(
+            rect,
+            2.0,
+            if is_close {
+                tokens::ACCENT
+            } else {
+                tokens::BG_SUBTLE
+            },
+        );
     }
-    let fg = if resp.hovered() {
+    let fg = if resp.hovered() && is_close {
         Color32::WHITE
     } else {
         tokens::INK_PRIMARY
     };
     let c = rect.center();
     let s = Stroke::new(1.3, fg);
-    p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], s);
-    p.line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], s);
+    if is_close {
+        p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], s);
+        p.line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], s);
+    } else {
+        p.line_segment([Pos2::new(c.x - 5.0, c.y + 3.0), Pos2::new(c.x + 5.0, c.y + 3.0)], s);
+    }
     resp.clicked()
 }
 
@@ -618,7 +653,9 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = ViewportBuilder::default()
         .with_title(if uninstall_mode { "Uninstall OWPE" } else { "OWPE Setup" })
-        .with_inner_size([640.0, 420.0])
+        .with_inner_size([700.0, 460.0])
+        .with_min_inner_size([700.0, 460.0])
+        .with_max_inner_size([700.0, 460.0])
         .with_resizable(false)
         .with_decorations(false);
     if let Some(icon) = load_setup_icon() {
