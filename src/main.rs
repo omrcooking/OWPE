@@ -54,7 +54,6 @@ enum TrayAction {
     Show,
     TogglePause,
     StopAll,
-    Quit,
 }
 
 fn build_tray_icon() -> Icon {
@@ -197,10 +196,11 @@ struct OwpeApp {
     filter: FilterKind,
     search_query: String,
     global_paused: Arc<AtomicBool>,
-    auto_paused: bool,
+    auto_paused: Arc<AtomicBool>,
+    auto_pause_enabled: Arc<AtomicBool>,
+    studio_visible: Arc<AtomicBool>,
     autostart: bool,
     error_banner: Option<String>,
-    last_fs_check: Instant,
     preview_time: f32,
     last_frame: Instant,
     tray_rx: Receiver<TrayAction>,
@@ -212,9 +212,45 @@ impl OwpeApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         configure_theme(&cc.egui_ctx);
 
+        let state = AppState::load();
         let engine = Arc::new(Mutex::new(Dx12Engine::new()));
         let global_paused = Arc::new(AtomicBool::new(false));
+        let auto_paused = Arc::new(AtomicBool::new(false));
+        let auto_pause_enabled = Arc::new(AtomicBool::new(state.settings.auto_pause_fullscreen));
+        let studio_visible = Arc::new(AtomicBool::new(!start_minimized));
         let allow_close = Arc::new(AtomicBool::new(false));
+
+        // Background fullscreen auto-pause watcher (0% UI overhead even when hidden in tray)
+        {
+            let fs_engine = Arc::clone(&engine);
+            let fs_global = Arc::clone(&global_paused);
+            let fs_auto = Arc::clone(&auto_paused);
+            let fs_enabled = Arc::clone(&auto_pause_enabled);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                if !fs_enabled.load(Ordering::Relaxed) {
+                    if fs_auto.swap(false, Ordering::SeqCst) {
+                        if let Ok(eng) = fs_engine.lock() {
+                            eng.set_all_paused(fs_global.load(Ordering::SeqCst));
+                        }
+                    }
+                    continue;
+                }
+                let active = fs_engine
+                    .lock()
+                    .map(|e| e.active_count() > 0)
+                    .unwrap_or(false);
+                if active {
+                    let fs = win32::is_fullscreen_app_active();
+                    if fs != fs_auto.load(Ordering::SeqCst) {
+                        fs_auto.store(fs, Ordering::SeqCst);
+                        if let Ok(eng) = fs_engine.lock() {
+                            eng.set_all_paused(fs_global.load(Ordering::SeqCst) || fs);
+                        }
+                    }
+                }
+            });
+        }
 
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_menu = Menu::new();
@@ -235,9 +271,12 @@ impl OwpeApp {
         let menu_ctx = cc.egui_ctx.clone();
         let menu_engine = Arc::clone(&engine);
         let menu_paused = Arc::clone(&global_paused);
+        let menu_auto = Arc::clone(&auto_paused);
+        let menu_visible = Arc::clone(&studio_visible);
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
             match ev.id.0.as_str() {
                 "show" => {
+                    menu_visible.store(true, Ordering::SeqCst);
                     win32::set_studio_window_visible(true);
                     let _ = menu_tx.send(TrayAction::Show);
                     menu_ctx.request_repaint();
@@ -246,17 +285,21 @@ impl OwpeApp {
                     let next = !menu_paused.load(Ordering::SeqCst);
                     menu_paused.store(next, Ordering::SeqCst);
                     if let Ok(eng) = menu_engine.lock() {
-                        eng.set_all_paused(next);
+                        eng.set_all_paused(next || menu_auto.load(Ordering::SeqCst));
                     }
                     let _ = menu_tx.send(TrayAction::TogglePause);
-                    menu_ctx.request_repaint();
+                    if menu_visible.load(Ordering::SeqCst) {
+                        menu_ctx.request_repaint();
+                    }
                 }
                 "stop" => {
                     if let Ok(mut eng) = menu_engine.lock() {
                         eng.stop_all();
                     }
                     let _ = menu_tx.send(TrayAction::StopAll);
-                    menu_ctx.request_repaint();
+                    if menu_visible.load(Ordering::SeqCst) {
+                        menu_ctx.request_repaint();
+                    }
                 }
                 "quit" => {
                     if let Ok(mut eng) = menu_engine.lock() {
@@ -270,6 +313,7 @@ impl OwpeApp {
 
         let click_tx = tray_tx.clone();
         let click_ctx = cc.egui_ctx.clone();
+        let click_visible = Arc::clone(&studio_visible);
         TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -277,13 +321,13 @@ impl OwpeApp {
                 ..
             } = ev
             {
+                click_visible.store(true, Ordering::SeqCst);
                 win32::set_studio_window_visible(true);
                 let _ = click_tx.send(TrayAction::Show);
                 click_ctx.request_repaint();
             }
         }));
 
-        let state = AppState::load();
         let monitors = win32::enumerate_monitors();
         let virtual_bounds = win32::get_virtual_desktop_bounds();
         let mut error_banner = None;
@@ -332,10 +376,11 @@ impl OwpeApp {
             filter: FilterKind::All,
             search_query: String::new(),
             global_paused,
-            auto_paused: false,
+            auto_paused,
+            auto_pause_enabled,
+            studio_visible,
             autostart: win32::is_autostart_enabled(),
             error_banner,
-            last_fs_check: Instant::now(),
             preview_time: 0.0,
             last_frame: Instant::now(),
             tray_rx,
@@ -379,7 +424,8 @@ impl OwpeApp {
         }
 
         let params = item.params.clone();
-        let paused = self.global_paused.load(Ordering::SeqCst) || self.auto_paused;
+        let paused =
+            self.global_paused.load(Ordering::SeqCst) || self.auto_paused.load(Ordering::SeqCst);
         let apply_res = self
             .engine
             .lock()
@@ -622,6 +668,7 @@ impl OwpeApp {
                         );
                         if close_resp.clicked() {
                             if self.state.settings.minimize_to_tray {
+                                self.studio_visible.store(false, Ordering::SeqCst);
                                 win32::set_studio_window_visible(false);
                             } else {
                                 if let Ok(mut eng) = self.engine.lock() {
@@ -686,7 +733,7 @@ impl OwpeApp {
                             }
                             self.state.assignments.clear();
                             self.global_paused.store(false, Ordering::SeqCst);
-                            self.auto_paused = false;
+                            self.auto_paused.store(false, Ordering::SeqCst);
                             let _ = self.state.save();
                         }
 
@@ -703,7 +750,7 @@ impl OwpeApp {
                             let next = !is_paused;
                             self.global_paused.store(next, Ordering::SeqCst);
                             if let Ok(eng) = self.engine.lock() {
-                                eng.set_all_paused(next || self.auto_paused);
+                                eng.set_all_paused(next || self.auto_paused.load(Ordering::SeqCst));
                             }
                         }
 
@@ -1014,8 +1061,13 @@ impl OwpeApp {
                         )
                         .changed()
                     {
-                        if !self.state.settings.auto_pause_fullscreen && self.auto_paused {
-                            self.auto_paused = false;
+                        self.auto_pause_enabled.store(
+                            self.state.settings.auto_pause_fullscreen,
+                            Ordering::SeqCst,
+                        );
+                        if !self.state.settings.auto_pause_fullscreen
+                            && self.auto_paused.swap(false, Ordering::SeqCst)
+                        {
                             if let Ok(eng) = self.engine.lock() {
                                 eng.set_all_paused(self.global_paused.load(Ordering::SeqCst));
                             }
@@ -1425,6 +1477,7 @@ impl eframe::App for OwpeApp {
             && self.state.settings.minimize_to_tray
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.studio_visible.store(false, Ordering::SeqCst);
             win32::set_studio_window_visible(false);
         }
 
@@ -1432,6 +1485,7 @@ impl eframe::App for OwpeApp {
         while let Ok(act) = self.tray_rx.try_recv() {
             match act {
                 TrayAction::Show => {
+                    self.studio_visible.store(true, Ordering::SeqCst);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1440,40 +1494,18 @@ impl eframe::App for OwpeApp {
                 TrayAction::StopAll => {
                     self.state.assignments.clear();
                     self.global_paused.store(false, Ordering::SeqCst);
-                    self.auto_paused = false;
+                    self.auto_paused.store(false, Ordering::SeqCst);
                     let _ = self.state.save();
                 }
-                TrayAction::Quit => {
-                    if let Ok(mut eng) = self.engine.lock() {
-                        eng.stop_all();
-                    }
-                    std::process::exit(0);
-                }
             }
         }
 
-        // Periodic fullscreen auto-pause check (every 1.5s)
-        if self.last_fs_check.elapsed() >= Duration::from_millis(1500) {
-            self.last_fs_check = Instant::now();
-            let active = self
-                .engine
-                .lock()
-                .map(|e| e.active_count() > 0)
-                .unwrap_or(false);
-            if active && self.state.settings.auto_pause_fullscreen {
-                let fs = win32::is_fullscreen_app_active();
-                if fs != self.auto_paused {
-                    self.auto_paused = fs;
-                    if let Ok(eng) = self.engine.lock() {
-                        eng.set_all_paused(
-                            self.global_paused.load(Ordering::SeqCst) || self.auto_paused,
-                        );
-                    }
-                }
-            }
+        // When hidden in system tray, skip UI rendering and DO NOT schedule repaints (0% UI CPU!)
+        if !self.studio_visible.load(Ordering::SeqCst) {
+            return;
         }
 
-        let dt = self.last_frame.elapsed().as_secs_f32().min(0.05);
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
         self.last_frame = Instant::now();
         self.preview_time += dt;
 
@@ -1481,8 +1513,8 @@ impl eframe::App for OwpeApp {
         self.render_inspector(ctx);
         self.render_main_stage(ctx);
 
-        // Smooth 30fps preview repaint while Studio window is open
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Gentle 12 FPS preview repaint only while Studio window is visible
+        ctx.request_repaint_after(Duration::from_millis(80));
     }
 }
 
