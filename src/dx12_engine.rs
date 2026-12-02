@@ -19,6 +19,7 @@ use crate::config::{GraphicsApi, WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx11_engine;
 use crate::gl_engine;
 use crate::osavm::{AddonPermissions, NativeDllAddon, OwpeSecureVm};
+use crate::vulkan_engine;
 use crate::win32;
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 
@@ -287,7 +288,10 @@ impl Dx12Engine {
                 GraphicsApi::OpenGl => gl_engine::run_gl_worker(
                     x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
                 ),
-                GraphicsApi::Dx12 | GraphicsApi::Vulkan => run_dx12_worker(
+                GraphicsApi::Dx12 => run_dx12_worker(
+                    x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
+                ),
+                GraphicsApi::Vulkan => vulkan_engine::run_vulkan_worker(
                     x, y, width, height, item, params, paused, fps, addon, rx, init_tx,
                 ),
             })

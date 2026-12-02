@@ -10,6 +10,7 @@ description = "OWPE — Native DirectX 12 (siftx12) Open Wallpaper Engine for Wi
 
 [dependencies]
 siftx12 = { path = "../siftx12" }
+siftvulkan = { path = "../siftvulkan" }
 owpe-sdk = { path = "owpe-sdk" }
 owpe-sl = { path = "owpe-sl" }
 libloading = "0.8"

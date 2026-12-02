@@ -5,6 +5,7 @@ mod dx11_engine;
 mod dx12_engine;
 mod gl_engine;
 mod osavm;
+mod vulkan_engine;
 mod win32;
 
 use config::{
@@ -1304,7 +1305,7 @@ impl OwpeApp {
                                 GraphicsApi::OpenGl => "OpenGL",
                                 GraphicsApi::Dx11 => "DX11",
                                 GraphicsApi::Dx12 => "siftx12 · DX12",
-                                GraphicsApi::Vulkan => "Vulkan (DX12)",
+                                GraphicsApi::Vulkan => "siftvulkan · Vulkan",
                             };
                             ui.label(
                                 RichText::new(api_badge)
@@ -2004,17 +2005,6 @@ impl eframe::App for OwpeApp {
                             }
                         }
                         ui.add_space(3.0);
-                    }
-
-                    if self.state.settings.graphics_api == GraphicsApi::Vulkan {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "Vulkan backend is pending; falls back to DirectX 12 for now.",
-                            )
-                            .size(11.0)
-                            .color(tokens::INK_MUTED),
-                        );
                     }
 
                     ui.add_space(14.0);

@@ -6,3 +6,4 @@ license = "MIT"
 description = "OWSL — Minimal cross-API shader language & IR compiler (HLSL DX12/DX11, GLSL OpenGL, Vulkan GLSL/SPIR-V)"
 
 [dependencies]
+naga = { version = "24", features = ["glsl-in", "spv-out"] }
