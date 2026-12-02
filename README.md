@@ -33,8 +33,9 @@ Native Windows live wallpaper engine and standalone 3D scene studio written in R
 | `crates/owpe-sl/` | OWSL cross-API shader compiler (HLSL SM 5.0, GLSL 330, GLSL 450 + SPIR-V) |
 | `crates/owpe-sdk/` | Public Rust SDK for authoring native 2D & GPU 3D `.dll` addons |
 | `crates/owpe-3d/` | Official OWPE 3D GPU addon (`owpe_3d.dll` -> `examples/owpe_3d.owpe`) |
+| `crates/owpe-installer/` | Native Windows Setup & Uninstaller (`owpe-setup.exe`) |
 | `assets/` | Vector SVG, PNG, and multi-size Windows ICO icons for OWPE & OWPE Studio |
-| `scripts/package-release.ps1` | Builds and packages `dist/OWPE-v0.1.0-win64.zip` |
+| `scripts/package-release.ps1` | Builds portable ZIP + self-contained `OWPE-Setup-v0.1.0-win64.exe` |
 
 ## Building
 

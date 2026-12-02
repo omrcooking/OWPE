@@ -6,6 +6,7 @@ members = [
     "crates/owpe-sdk",
     "crates/owpe-sl",
     "crates/owpe-3d",
+    "crates/owpe-installer",
 ]
 default-members = [
     "crates/owpe",

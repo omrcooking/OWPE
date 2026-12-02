@@ -2428,6 +2428,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "owpe-installer"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "eframe",
+ "image",
+ "rfd",
+ "windows",
+ "winresource",
+ "zip",
+]
+
+[[package]]
 name = "owpe-sdk"
 version = "0.1.0"
 
