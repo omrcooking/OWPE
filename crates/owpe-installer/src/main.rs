@@ -12,7 +12,7 @@ use eframe::egui::{
     Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
 
-use install::{has_embedded_payload, run_install, run_uninstall, InstallOptions, APP_VERSION};
+use install::{run_install, run_uninstall, InstallOptions, APP_VERSION};
 
 const OWPE_ICON_PNG: &[u8] = include_bytes!("../../../assets/owpe.png");
 
@@ -260,22 +260,10 @@ impl eframe::App for SetupApp {
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    let mode_txt = if has_embedded_payload() {
-                        "STANDALONE SETUP"
-                    } else {
-                        "LOCAL BUILD MODE"
-                    };
                     ui.label(
-                        RichText::new(mode_txt)
+                        RichText::new(format!("Version {APP_VERSION}"))
                             .family(FontFamily::Monospace)
-                            .size(9.5)
-                            .color(tokens::INK_MUTED),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("MIT · WINDOWS X64")
-                            .family(FontFamily::Monospace)
-                            .size(9.5)
+                            .size(10.5)
                             .color(tokens::INK_MUTED),
                     );
                 });
@@ -340,14 +328,6 @@ impl SetupApp {
                     .size(22.0)
                     .strong()
                     .color(tokens::INK_PRIMARY),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Native DirectX 12 & Vulkan live wallpaper engine and 3D scene studio.",
-                )
-                .size(12.0)
-                .color(tokens::INK_SECONDARY),
             );
 
             ui.add_space(18.0);

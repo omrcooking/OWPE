@@ -8,6 +8,7 @@ Write-Host "1/3 Building OWPE workspace binaries (release)..." -ForegroundColor 
 $env:RUSTC = "rustcc"
 Remove-Item Env:OWPE_PAYLOAD_ZIP -ErrorAction SilentlyContinue
 cargocc build --release -p owpe -p owpe-studio -p owpe_3d
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 $outDir = Join-Path $root "dist\OWPE-v$Version-win64"
@@ -37,7 +38,9 @@ Compress-Archive -Path "$outDir\*" -DestinationPath $zipPath -CompressionLevel O
 Write-Host "3/3 Building self-contained Windows Setup executable..." -ForegroundColor Cyan
 $env:OWPE_PAYLOAD_ZIP = $zipPath
 cargocc build --release -p owpe-installer
+$buildCode = $LASTEXITCODE
 Remove-Item Env:OWPE_PAYLOAD_ZIP -ErrorAction SilentlyContinue
+if ($buildCode -ne 0) { exit $buildCode }
 Copy-Item (Join-Path $root "target\release\owpe-setup.exe") $setupOut
 
 Write-Host "Packaged release successfully:" -ForegroundColor Green
