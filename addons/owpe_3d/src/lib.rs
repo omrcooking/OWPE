@@ -65,16 +65,18 @@ impl Vec3 {
 
 struct Mesh3D {
     positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
     triangles: Vec<[usize; 3]>,
 }
 
 impl Mesh3D {
-    /// Generates a smooth architectural 3D Torus Knot (p=2, q=3) as the built-in default 3D object.
+    /// Generates a smooth, outward-facing 3D Torus Knot (p=2, q=3) with analytic vertex normals.
     fn torus_knot() -> Self {
-        let seg_u = 96usize;
-        let seg_v = 16usize;
-        let tube_r = 0.22f32;
+        let seg_u = 128usize;
+        let seg_v = 24usize;
+        let tube_r = 0.23f32;
         let mut positions = Vec::with_capacity(seg_u * seg_v);
+        let mut normals = Vec::with_capacity(seg_u * seg_v);
         let mut triangles = Vec::with_capacity(seg_u * seg_v * 2);
 
         let knot_point = |t: f32| -> Vec3 {
@@ -95,16 +97,18 @@ impl Mesh3D {
                 Vec3::new(1.0, 0.0, 0.0)
             };
             let binormal = tangent.cross(up).normalize();
-            let normal = binormal.cross(tangent).normalize();
+            let normal_ref = binormal.cross(tangent).normalize();
 
             for iv in 0..seg_v {
                 let phi = (iv as f32 / seg_v as f32) * std::f32::consts::TAU;
                 let (sp, cp) = phi.sin_cos();
-                let offset = normal.scale(cp * tube_r).add(binormal.scale(sp * tube_r));
-                positions.push(c.add(offset));
+                let out_n = normal_ref.scale(cp).add(binormal.scale(sp)).normalize();
+                positions.push(c.add(out_n.scale(tube_r)));
+                normals.push(out_n);
             }
         }
 
+        // Verify winding so face normal agrees with outward vertex normal
         for iu in 0..seg_u {
             let iu_next = (iu + 1) % seg_u;
             for iv in 0..seg_v {
@@ -113,20 +117,30 @@ impl Mesh3D {
                 let b = iu_next * seg_v + iv;
                 let c = iu_next * seg_v + iv_next;
                 let d = iu * seg_v + iv_next;
-                triangles.push([a, b, c]);
-                triangles.push([a, c, d]);
+
+                let fn1 = positions[b]
+                    .sub(positions[a])
+                    .cross(positions[c].sub(positions[a]));
+                if fn1.dot(normals[a]) >= 0.0 {
+                    triangles.push([a, b, c]);
+                    triangles.push([a, c, d]);
+                } else {
+                    triangles.push([a, c, b]);
+                    triangles.push([a, d, c]);
+                }
             }
         }
 
         let mut mesh = Self {
             positions,
+            normals,
             triangles,
         };
         mesh.normalize_bounds();
         mesh
     }
 
-    /// Loads any standard Wavefront `.obj` 3D model file and auto-normalizes it to unit radius.
+    /// Loads any standard Wavefront `.obj` 3D model, normalizes it, and computes smooth vertex normals.
     fn load_obj(path: &str) -> Option<Self> {
         let file = File::open(path).ok()?;
         let reader = BufReader::new(file);
@@ -165,7 +179,6 @@ impl Mesh3D {
                             }
                         }
                     }
-                    // Fan-triangulate quads and n-gons
                     if poly.len() >= 3 {
                         for i in 1..(poly.len() - 1) {
                             triangles.push([poly[0], poly[i], poly[i + 1]]);
@@ -179,8 +192,23 @@ impl Mesh3D {
         if positions.is_empty() || triangles.is_empty() {
             return None;
         }
+
+        let mut normals = vec![Vec3::default(); positions.len()];
+        for &[i0, i1, i2] in &triangles {
+            let n = positions[i1]
+                .sub(positions[i0])
+                .cross(positions[i2].sub(positions[i0]));
+            normals[i0] = normals[i0].add(n);
+            normals[i1] = normals[i1].add(n);
+            normals[i2] = normals[i2].add(n);
+        }
+        for n in &mut normals {
+            *n = n.normalize();
+        }
+
         let mut mesh = Self {
             positions,
+            normals,
             triangles,
         };
         mesh.normalize_bounds();
@@ -218,31 +246,31 @@ fn palette_rgb(idx: u32) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     match idx {
         1 => (
             [0.949, 0.937, 0.910], // paper bg
-            [0.22, 0.21, 0.19],    // base surface
+            [0.24, 0.23, 0.21],    // base surface
             [0.75, 0.72, 0.67],    // grid
             [0.851, 0.263, 0.149], // vermilion rim
         ),
         2 => (
             [0.078, 0.098, 0.122], // slate
-            [0.62, 0.68, 0.74],
+            [0.58, 0.65, 0.72],
             [0.18, 0.24, 0.30],
             [0.878, 0.478, 0.247],
         ),
         3 => (
             [0.071, 0.067, 0.055], // amber
-            [0.78, 0.62, 0.32],
+            [0.76, 0.59, 0.30],
             [0.22, 0.19, 0.13],
             [0.910, 0.416, 0.173],
         ),
         4 => (
             [0.082, 0.102, 0.086], // moss
-            [0.64, 0.70, 0.63],
+            [0.60, 0.67, 0.59],
             [0.19, 0.24, 0.20],
             [0.788, 0.416, 0.231],
         ),
         _ => (
             [0.086, 0.086, 0.078], // charcoal
-            [0.76, 0.74, 0.70],
+            [0.72, 0.70, 0.66],
             [0.22, 0.21, 0.19],
             [0.851, 0.263, 0.149],
         ),
@@ -253,11 +281,13 @@ struct Owpe3DAddon {
     mesh: Mesh3D,
     loaded_model_path: String,
     zbuf: Vec<f32>,
+    aa_scratch: Vec<u8>,
     smooth_mx: f32,
     smooth_my: f32,
 }
 
 impl Owpe3DAddon {
+    #[inline]
     fn project(v: Vec3, cam_dist: f32, w: f32, h: f32) -> Option<(f32, f32, f32)> {
         let z = v.z + cam_dist;
         if z < 0.25 {
@@ -290,7 +320,7 @@ impl Owpe3DAddon {
         };
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let steps = dx.abs().max(dy.abs()).min(1600.0) as i32;
+        let steps = dx.abs().max(dy.abs()).min(1800.0) as i32;
         if steps <= 0 {
             return;
         }
@@ -314,6 +344,57 @@ impl Owpe3DAddon {
             }
         }
     }
+
+    /// Fast silhouette anti-aliasing pass on high-contrast depth/color edges.
+    fn apply_silhouette_aa(&mut self, rgba: &mut [u8], w: usize, h: usize) {
+        if w < 3 || h < 3 {
+            return;
+        }
+        if self.aa_scratch.len() != rgba.len() {
+            self.aa_scratch.resize(rgba.len(), 255);
+        }
+        self.aa_scratch.copy_from_slice(rgba);
+        let src = &self.aa_scratch;
+
+        for y in 1..(h - 1) {
+            let row = y * w;
+            for x in 1..(w - 1) {
+                let idx = row + x;
+                let zc = self.zbuf[idx];
+                let zl = self.zbuf[idx - 1];
+                let zr = self.zbuf[idx + 1];
+                let zu = self.zbuf[idx - w];
+                let zd = self.zbuf[idx + w];
+
+                // Detect silhouette boundary (finite depth adjacent to background or big depth jump)
+                let edge = (zc.is_infinite() != zl.is_infinite())
+                    || (zc.is_infinite() != zr.is_infinite())
+                    || (zc.is_infinite() != zu.is_infinite())
+                    || (zc.is_infinite() != zd.is_infinite())
+                    || (zc.is_finite()
+                        && ((zc - zl).abs() > 0.35
+                            || (zc - zr).abs() > 0.35
+                            || (zc - zu).abs() > 0.35
+                            || (zc - zd).abs() > 0.35));
+
+                if edge {
+                    let p = idx * 4;
+                    let pl = (idx - 1) * 4;
+                    let pr = (idx + 1) * 4;
+                    let pu = (idx - w) * 4;
+                    let pd = (idx + w) * 4;
+                    for c in 0..3 {
+                        let sum = src[p + c] as u32 * 4
+                            + src[pl + c] as u32
+                            + src[pr + c] as u32
+                            + src[pu + c] as u32
+                            + src[pd + c] as u32;
+                        rgba[p + c] = (sum / 8) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl OwpeAddon for Owpe3DAddon {
@@ -322,6 +403,7 @@ impl OwpeAddon for Owpe3DAddon {
             mesh: Mesh3D::torus_knot(),
             loaded_model_path: String::new(),
             zbuf: Vec::new(),
+            aa_scratch: Vec::new(),
             smooth_mx: 0.5,
             smooth_my: 0.5,
         }
@@ -368,52 +450,67 @@ impl OwpeAddon for Owpe3DAddon {
         self.smooth_my += (ctx.mouse_y.clamp(0.0, 1.0) - self.smooth_my) * follow;
 
         let yaw = ctx.time * 0.42 + (self.smooth_mx - 0.5) * 2.4;
-        let pitch = 0.26 + (self.smooth_my - 0.5) * 1.15;
+        let pitch = 0.24 + (self.smooth_my - 0.5) * 1.15;
         let cam_dist = ctx.custom.clamp(1.8, 5.5);
 
-        // 1. Draw architectural 3D perspective floor grid
+        // 1. Subtle architectural 3D floor grid
         let grid_u8 = [
             (grid_f[0] * 255.0) as u8,
             (grid_f[1] * 255.0) as u8,
             (grid_f[2] * 255.0) as u8,
         ];
-        let floor_y = -1.22f32;
+        let floor_y = -1.25f32;
         for i in -5..=5 {
             let f = i as f32 * 0.45;
-            let a1 = Vec3::new(f, floor_y, -2.25).rotate_y(yaw * 0.35).rotate_x(pitch * 0.45);
-            let b1 = Vec3::new(f, floor_y, 2.25).rotate_y(yaw * 0.35).rotate_x(pitch * 0.45);
-            self.draw_line_3d(rgba_out, w as i32, h as i32, a1, b1, cam_dist, grid_u8, 0.45);
+            let a1 = Vec3::new(f, floor_y, -2.25)
+                .rotate_y(yaw * 0.35)
+                .rotate_x(pitch * 0.45);
+            let b1 = Vec3::new(f, floor_y, 2.25)
+                .rotate_y(yaw * 0.35)
+                .rotate_x(pitch * 0.45);
+            self.draw_line_3d(rgba_out, w as i32, h as i32, a1, b1, cam_dist, grid_u8, 0.35);
 
-            let a2 = Vec3::new(-2.25, floor_y, f).rotate_y(yaw * 0.35).rotate_x(pitch * 0.45);
-            let b2 = Vec3::new(2.25, floor_y, f).rotate_y(yaw * 0.35).rotate_x(pitch * 0.45);
-            self.draw_line_3d(rgba_out, w as i32, h as i32, a2, b2, cam_dist, grid_u8, 0.45);
+            let a2 = Vec3::new(-2.25, floor_y, f)
+                .rotate_y(yaw * 0.35)
+                .rotate_x(pitch * 0.45);
+            let b2 = Vec3::new(2.25, floor_y, f)
+                .rotate_y(yaw * 0.35)
+                .rotate_x(pitch * 0.45);
+            self.draw_line_3d(rgba_out, w as i32, h as i32, a2, b2, cam_dist, grid_u8, 0.35);
         }
 
-        // 2. Transform and rasterize 3D mesh with studio 3-point lighting + Z-buffer
+        // 2. Transform vertices & smooth normals
         let light_key = Vec3::new(0.55, 0.72, -0.45).normalize();
-        let light_rim = Vec3::new(-0.7, 0.35, 0.65).normalize();
+        let light_rim = Vec3::new(-0.72, 0.35, 0.60).normalize();
         let view_dir = Vec3::new(0.0, 0.0, -1.0);
-        let wire_blend = ((ctx.density - 0.5) * 2.0).clamp(0.0, 1.0);
+        // Solid smooth 3D by default; wireframe only blends in when density > 0.85
+        let wire_blend = ((ctx.density - 0.85) / 0.15).clamp(0.0, 1.0);
         let wf = w as f32;
         let hf = h as f32;
 
-        let transformed: Vec<Vec3> = self
+        let transformed_pos: Vec<Vec3> = self
             .mesh
             .positions
             .iter()
             .map(|&p| p.rotate_y(yaw).rotate_x(pitch))
             .collect();
+        let transformed_nrm: Vec<Vec3> = self
+            .mesh
+            .normals
+            .iter()
+            .map(|&n| n.rotate_y(yaw).rotate_x(pitch).normalize())
+            .collect();
 
         for &[i0, i1, i2] in &self.mesh.triangles {
-            let v0 = transformed[i0];
-            let v1 = transformed[i1];
-            let v2 = transformed[i2];
+            let v0 = transformed_pos[i0];
+            let v1 = transformed_pos[i1];
+            let v2 = transformed_pos[i2];
 
-            let normal = v1.sub(v0).cross(v2.sub(v0)).normalize();
-            // Backface culling in view space
+            // Outward face normal + front-face visibility test
+            let face_n = v1.sub(v0).cross(v2.sub(v0));
             let center = v0.add(v1).add(v2).scale(1.0 / 3.0);
-            let to_cam = Vec3::new(-center.x, -center.y, -(center.z + cam_dist)).normalize();
-            if normal.dot(to_cam) <= 0.0 {
+            let to_cam = Vec3::new(-center.x, -center.y, -(center.z + cam_dist));
+            if face_n.dot(to_cam) <= 0.0 {
                 continue;
             }
 
@@ -431,18 +528,9 @@ impl OwpeAddon for Owpe3DAddon {
             }
             let inv_area = 1.0 / area;
 
-            // Studio 3-point shading (Key + Hemisphere Ambient + Vermilion Rim + Specular)
-            let diff = normal.dot(light_key).max(0.0);
-            let hemi = 0.20 + 0.16 * (normal.y * 0.5 + 0.5);
-            let fresnel = (1.0 - normal.dot(to_cam).clamp(0.0, 1.0)).powi(3);
-            let rim = fresnel * (0.4 + 0.6 * normal.dot(light_rim).max(0.0));
-            let half_v = light_key.add(view_dir.scale(-1.0)).normalize();
-            let spec = normal.dot(half_v).max(0.0).powi(18) * 0.42;
-
-            let r = (base_f[0] * (hemi + diff * 0.82) + rim_f[0] * rim * 0.95 + spec).clamp(0.0, 1.0);
-            let g = (base_f[1] * (hemi + diff * 0.82) + rim_f[1] * rim * 0.95 + spec).clamp(0.0, 1.0);
-            let b = (base_f[2] * (hemi + diff * 0.82) + rim_f[2] * rim * 0.95 + spec).clamp(0.0, 1.0);
-            let tri_rgb = [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8];
+            let n0 = transformed_nrm[i0];
+            let n1 = transformed_nrm[i1];
+            let n2 = transformed_nrm[i2];
 
             let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
             let max_x = x0.max(x1).max(x2).ceil().min(wf - 1.0) as i32;
@@ -462,27 +550,50 @@ impl OwpeAddon for Owpe3DAddon {
                         let idx = row + px as usize;
                         if z < self.zbuf[idx] {
                             self.zbuf[idx] = z;
-                            let p = idx * 4;
-                            if wire_blend > 0.05 && (w0 < 0.045 || w1 < 0.045 || w2 < 0.045) {
-                                rgba_out[p] = ((tri_rgb[0] as f32) * (1.0 - wire_blend)
-                                    + rim_f[0] * 255.0 * wire_blend)
-                                    as u8;
-                                rgba_out[p + 1] = ((tri_rgb[1] as f32) * (1.0 - wire_blend)
-                                    + rim_f[1] * 255.0 * wire_blend)
-                                    as u8;
-                                rgba_out[p + 2] = ((tri_rgb[2] as f32) * (1.0 - wire_blend)
-                                    + rim_f[2] * 255.0 * wire_blend)
-                                    as u8;
-                            } else {
-                                rgba_out[p] = tri_rgb[0];
-                                rgba_out[p + 1] = tri_rgb[1];
-                                rgba_out[p + 2] = tri_rgb[2];
+
+                            // Smooth per-pixel interpolated Phong shading
+                            let n = Vec3::new(
+                                n0.x * w0 + n1.x * w1 + n2.x * w2,
+                                n0.y * w0 + n1.y * w1 + n2.y * w2,
+                                n0.z * w0 + n1.z * w1 + n2.z * w2,
+                            )
+                            .normalize();
+
+                            let diff = n.dot(light_key).max(0.0);
+                            let hemi = 0.20 + 0.16 * (n.y * 0.5 + 0.5);
+                            let fresnel = (1.0 - n.dot(view_dir).clamp(0.0, 1.0)).powi(3);
+                            let rim = fresnel * (0.35 + 0.65 * n.dot(light_rim).max(0.0));
+                            let half_v = light_key.add(view_dir).normalize();
+                            let spec = n.dot(half_v).max(0.0).powi(24) * 0.45;
+
+                            let mut r =
+                                (base_f[0] * (hemi + diff * 0.80) + rim_f[0] * rim * 0.90 + spec)
+                                    .clamp(0.0, 1.0);
+                            let mut g =
+                                (base_f[1] * (hemi + diff * 0.80) + rim_f[1] * rim * 0.90 + spec)
+                                    .clamp(0.0, 1.0);
+                            let mut b =
+                                (base_f[2] * (hemi + diff * 0.80) + rim_f[2] * rim * 0.90 + spec)
+                                    .clamp(0.0, 1.0);
+
+                            if wire_blend > 0.01 && (w0 < 0.04 || w1 < 0.04 || w2 < 0.04) {
+                                r = r * (1.0 - wire_blend) + rim_f[0] * wire_blend;
+                                g = g * (1.0 - wire_blend) + rim_f[1] * wire_blend;
+                                b = b * (1.0 - wire_blend) + rim_f[2] * wire_blend;
                             }
+
+                            let p = idx * 4;
+                            rgba_out[p] = (r * 255.0) as u8;
+                            rgba_out[p + 1] = (g * 255.0) as u8;
+                            rgba_out[p + 2] = (b * 255.0) as u8;
                         }
                     }
                 }
             }
         }
+
+        // 3. Smooth silhouette edges
+        self.apply_silhouette_aa(rgba_out, w, h);
     }
 }
 

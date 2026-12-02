@@ -502,10 +502,10 @@ fn run_dx12_worker(
                     if let Some(spec) = addon_spec.as_ref() {
                         if let Some(dll_path) = spec.dll_path.as_deref() {
                             if let Ok(dll) = NativeDllAddon::load(dll_path) {
-                                // Render native DLL addons at crisp 960x540 (scaled by DX12 bilinear pass)
+                                // Render native DLL addons at crisp 720p (scaled by DX12 bilinear pass)
                                 let aspect = (w_u32 as f32 / h_u32.max(1) as f32).clamp(0.5, 3.0);
-                                let dw = ((540.0 * aspect).round() as u32).clamp(320, 1280) & !1;
-                                let dh = 540u32;
+                                let dw = ((720.0 * aspect).round() as u32).clamp(480, 1600) & !1;
+                                let dh = 720u32;
                                 let byte_len = (dw as usize) * (dh as usize) * 4;
                                 if let Ok(desc) = BufferDesc::new(byte_len as u64, HeapType::Upload) {
                                     if let Ok(buf) = device.create_buffer(&desc) {
