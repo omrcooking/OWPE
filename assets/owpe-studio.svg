@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Warm archival paper chassis -->
+  <rect x="12" y="12" width="232" height="232" rx="44" fill="#F4F2ED"/>
+  <rect x="16" y="16" width="224" height="224" rx="40" fill="none" stroke="#181816" stroke-width="8"/>
+
+  <!-- Subtle drafting crosshairs -->
+  <line x1="128" y1="36" x2="128" y2="54" stroke="#B8B2A4" stroke-width="4" stroke-linecap="round"/>
+  <line x1="128" y1="202" x2="128" y2="220" stroke="#B8B2A4" stroke-width="4" stroke-linecap="round"/>
+  <line x1="36" y1="128" x2="54" y2="128" stroke="#B8B2A4" stroke-width="4" stroke-linecap="round"/>
+  <line x1="202" y1="128" x2="220" y2="128" stroke="#B8B2A4" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Isometric 3D cube: right shaded face -->
+  <polygon points="128,128 192,92 192,164 128,200" fill="#D6D1C6"/>
+  <!-- Isometric 3D cube: left mid face -->
+  <polygon points="128,128 64,92 64,164 128,200" fill="#EAE6DD"/>
+  <!-- Isometric 3D cube: top bright face -->
+  <polygon points="128,56 192,92 128,128 64,92" fill="#FAFAF6"/>
+
+  <!-- Crisp carbon ink isometric edges -->
+  <polygon points="128,56 192,92 192,164 128,200 64,164 64,92" fill="none" stroke="#181816" stroke-width="9" stroke-linejoin="round"/>
+  <line x1="128" y1="128" x2="128" y2="200" stroke="#181816" stroke-width="8" stroke-linecap="round"/>
+  <line x1="128" y1="128" x2="192" y2="92" stroke="#181816" stroke-width="8" stroke-linecap="round"/>
+  <line x1="128" y1="128" x2="64" y2="92" stroke="#181816" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- Signal Vermilion 3D pivot node -->
+  <circle cx="128" cy="128" r="14" fill="#D94326"/>
+</svg>

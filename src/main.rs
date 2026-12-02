@@ -64,32 +64,30 @@ enum TrayAction {
     StopAll,
 }
 
+const OWPE_ICON_PNG: &[u8] = include_bytes!("../assets/owpe.png");
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(OWPE_ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    })
+}
+
 fn build_tray_icon() -> Icon {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let border = x < 2 || y < 2 || x >= size - 2 || y >= size - 2;
-            let accent = (18..=26).contains(&x) && (5..=13).contains(&y);
-            let inner = ((x == 7 || x == 24) && (15..=25).contains(&y))
-                || ((y == 15 || y == 25) && (7..=24).contains(&x));
-            let (r, g, b, a) = if accent {
-                (0xD9, 0x43, 0x26, 0xFF)
-            } else if border {
-                (0x3A, 0x38, 0x34, 0xFF)
-            } else if inner {
-                (0xF4, 0xF2, 0xED, 0xFF)
-            } else {
-                (0x18, 0x18, 0x16, 0xFF)
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
+    if let Ok(img) = image::load_from_memory(OWPE_ICON_PNG) {
+        let resized = img
+            .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let (w, h) = resized.dimensions();
+        if let Ok(ic) = Icon::from_rgba(resized.into_raw(), w, h) {
+            return ic;
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 icon")
+    let rgba = vec![0x18u8; 32 * 32 * 4];
+    Icon::from_rgba(rgba, 32, 32).expect("valid 32x32 fallback icon")
 }
 
 fn palette_colors(name: &str) -> (Color32, Color32, Color32, Color32) {
@@ -2108,12 +2106,17 @@ impl eframe::App for OwpeApp {
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
+    let mut viewport = ViewportBuilder::default()
+        .with_title("OWPE — Open Wallpaper Engine")
+        .with_decorations(false)
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([360.0, 520.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("OWPE — Open Wallpaper Engine")
-            .with_decorations(false)
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([360.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 

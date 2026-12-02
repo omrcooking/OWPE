@@ -1078,13 +1078,30 @@ fn configure_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+const STUDIO_ICON_PNG: &[u8] = include_bytes!("../../../assets/owpe-studio.png");
+
+fn load_studio_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(STUDIO_ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = ViewportBuilder::default()
+        .with_title("OWPE Studio")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([920.0, 620.0])
+        .with_decorations(false);
+    if let Some(icon) = load_studio_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("OWPE Studio")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([920.0, 620.0])
-            .with_decorations(false),
+        viewport,
         depth_buffer: 24,
         ..Default::default()
     };
