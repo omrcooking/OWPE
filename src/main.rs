@@ -133,6 +133,71 @@ fn resolve_target_rect(
         .map(|m| (m.x, m.y, m.width, m.height))
 }
 
+fn braun_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let desired = Vec2::new(ui.available_width().max(120.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+
+    let mut changed = false;
+    let pad = 6.0;
+    let track_left = rect.left() + pad;
+    let track_right = rect.right() - pad;
+    let track_w = (track_right - track_left).max(1.0);
+
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            let next = min + t * (max - min);
+            if (next - *value).abs() > 1e-4 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    let t = ((*value - min) / (max - min).max(1e-5)).clamp(0.0, 1.0);
+    let thumb_x = track_left + t * track_w;
+    let cy = rect.center().y;
+    let p = ui.painter();
+
+    // Base recessed rail
+    let rail_rect = Rect::from_min_max(
+        Pos2::new(track_left, cy - 2.0),
+        Pos2::new(track_right, cy + 2.0),
+    );
+    p.rect_filled(rail_rect, 1.0, tokens::BORDER_HAIRLINE);
+
+    // Active filled segment
+    let active_color = if resp.dragged() || resp.hovered() {
+        tokens::ACCENT
+    } else {
+        tokens::INK_PRIMARY
+    };
+    let fill_rect = Rect::from_min_max(
+        Pos2::new(track_left, cy - 2.0),
+        Pos2::new(thumb_x, cy + 2.0),
+    );
+    p.rect_filled(fill_rect, 1.0, active_color);
+
+    // Tactile Braun rectangular fader cap
+    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(11.0, 16.0));
+    p.rect_filled(thumb_rect, 2.0, tokens::INK_PRIMARY);
+    p.rect_stroke(
+        thumb_rect,
+        2.0,
+        Stroke::new(1.5, tokens::BG_SURFACE),
+        StrokeKind::Outside,
+    );
+    // Center hairline indicator on fader cap
+    p.line_segment(
+        [Pos2::new(thumb_x, cy - 4.0), Pos2::new(thumb_x, cy + 4.0)],
+        Stroke::new(1.2, if resp.dragged() || resp.hovered() { tokens::ACCENT } else { tokens::BG_SURFACE }),
+    );
+
+    changed
+}
+
 fn configure_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\bahnschrift.ttf") {
@@ -913,10 +978,7 @@ impl OwpeApp {
                                     );
                                 });
                             });
-                            if ui
-                                .add(egui::Slider::new(&mut params.speed, 0.1..=2.5).show_value(false))
-                                .changed()
-                            {
+                            if braun_slider(ui, &mut params.speed, 0.1..=2.5) {
                                 changed = true;
                             }
 
@@ -931,10 +993,7 @@ impl OwpeApp {
                                     );
                                 });
                             });
-                            if ui
-                                .add(egui::Slider::new(&mut params.density, 0.1..=1.0).show_value(false))
-                                .changed()
-                            {
+                            if braun_slider(ui, &mut params.density, 0.1..=1.0) {
                                 changed = true;
                             }
 
