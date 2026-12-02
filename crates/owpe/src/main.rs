@@ -573,49 +573,59 @@ impl OwpeApp {
                     continue;
                 }
                 let wp_id = addon.wallpaper_id();
-                if !self.state.library.iter().any(|w| w.id == wp_id) {
+                let content_dir = std::path::Path::new(&addon.root_dir).join("Content");
+                let bundled_scene = content_dir.join("scene.obj");
+                let bundled_style = content_dir.join("scene.json");
+                let default_asset = if bundled_scene.is_file() {
+                    bundled_scene.to_string_lossy().to_string()
+                } else if bundled_style.is_file() {
+                    bundled_style.to_string_lossy().to_string()
+                } else {
+                    String::new()
+                };
+                let (kind, source, resolution) = if let Some(vid_p) = addon.video_path() {
+                    (
+                        WallpaperKind::Video,
+                        vid_p.to_string_lossy().to_string(),
+                        "2D Video Addon".into(),
+                    )
+                } else if let Some(img_p) = addon.image_path() {
+                    (
+                        WallpaperKind::Image,
+                        img_p.to_string_lossy().to_string(),
+                        "2D Addon".into(),
+                    )
+                } else {
+                    (
+                        WallpaperKind::Addon,
+                        addon.manifest.addon.id.clone(),
+                        "Addon".into(),
+                    )
+                };
+                let subtitle = format!(
+                    "Addon v{} · {}",
+                    addon.manifest.addon.version, addon.manifest.addon.author
+                );
+                if let Some(existing) = self.state.library.iter_mut().find(|w| w.id == wp_id) {
+                    existing.title = addon.manifest.addon.name.clone();
+                    existing.subtitle = subtitle;
+                    existing.kind = kind;
+                    existing.source = source;
+                    existing.resolution = resolution;
+                    if !default_asset.is_empty() {
+                        existing.params.asset_path = default_asset;
+                    }
+                } else {
                     let custom_default = addon
                         .manifest
                         .params
                         .first()
                         .map(|p| p.default)
                         .unwrap_or(0.5);
-                    let content_dir = std::path::Path::new(&addon.root_dir).join("Content");
-                    let bundled_scene = content_dir.join("scene.obj");
-                    let bundled_style = content_dir.join("scene.json");
-                    let default_asset = if bundled_scene.is_file() {
-                        bundled_scene.to_string_lossy().to_string()
-                    } else if bundled_style.is_file() {
-                        bundled_style.to_string_lossy().to_string()
-                    } else {
-                        String::new()
-                    };
-                    let (kind, source, resolution) = if let Some(vid_p) = addon.video_path() {
-                        (
-                            WallpaperKind::Video,
-                            vid_p.to_string_lossy().to_string(),
-                            "2D Video Addon".into(),
-                        )
-                    } else if let Some(img_p) = addon.image_path() {
-                        (
-                            WallpaperKind::Image,
-                            img_p.to_string_lossy().to_string(),
-                            "2D Addon".into(),
-                        )
-                    } else {
-                        (
-                            WallpaperKind::Addon,
-                            addon.manifest.addon.id.clone(),
-                            "Addon".into(),
-                        )
-                    };
                     self.state.library.push(WallpaperItem {
                         id: wp_id,
                         title: addon.manifest.addon.name.clone(),
-                        subtitle: format!(
-                            "Addon v{} · {}",
-                            addon.manifest.addon.version, addon.manifest.addon.author
-                        ),
+                        subtitle,
                         kind,
                         source,
                         resolution,

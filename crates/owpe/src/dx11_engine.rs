@@ -4,12 +4,14 @@ use std::time::{Duration, Instant};
 
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 use siftx11::{
-    compile_hlsl, BindFlags, Buffer, BufferDesc, ClearColor, ClearDepthStencilFlags, CullMode,
-    Device, DeviceContext, DeviceCreateFlags, DxgiFactory, FeatureLevel, FillMode, IndexFormat,
-    InputElementDesc, MapMode, PixelFormat, PixelShader, PrimitiveTopology, RasterizerDesc,
-    ShaderResourceView, ShaderStage, SwapChain, SwapChainDesc, Texture2DDesc, Usage, Viewport,
+    compile_hlsl, BindFlags, BlendDesc, BlendMode, Buffer, BufferDesc, ClearColor,
+    ClearDepthStencilFlags, CullMode, Device, DeviceContext, DeviceCreateFlags, DxgiFactory,
+    FeatureLevel, FillMode, IndexFormat, InputElementDesc, MapMode, PixelFormat, PixelShader,
+    PrimitiveTopology, RasterizerDesc, ShaderResourceView, ShaderStage, SwapChain, SwapChainDesc,
+    Texture2DDesc, Usage, Viewport,
 };
 
+use crate::clock_overlay::ClockRasterizer;
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
     as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
@@ -164,6 +166,9 @@ pub fn run_dx11_worker(
             .map_err(|e| format!("siftx11 CB3D create: {e}"))?;
 
         let (_dummy_buf, dummy_srv) = create_structured_srv(&device, 1)?;
+        let blend_alpha = device
+            .create_blend_state(&BlendDesc::from_mode(BlendMode::AlphaBlend))
+            .map_err(|e| format!("siftx11 blend_alpha create: {e}"))?;
 
         let floor_verts: [OwpeVertex3D; 4] = [
             OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
@@ -204,6 +209,7 @@ pub fn run_dx11_worker(
             cb_3d,
             _dummy_buf,
             dummy_srv,
+            blend_alpha,
             floor_vb,
             floor_ib,
         ))
@@ -226,6 +232,7 @@ pub fn run_dx11_worker(
         mut cb_3d,
         _dummy_buf,
         dummy_srv,
+        blend_alpha,
         floor_vb,
         floor_ib,
     ) = match init_res {
@@ -258,6 +265,8 @@ pub fn run_dx11_worker(
     let mut sim_time: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut needs_static_redraw = true;
+    let mut clock_raster = ClockRasterizer::new(w_u32, h_u32);
+    let mut clock_pair: Option<(Buffer, ShaderResourceView)> = None;
 
     let vp = Viewport::new(0.0, 0.0, w_u32 as f32, h_u32 as f32, 0.0, 1.0).unwrap_or_else(|_| {
         Viewport::new(0.0, 0.0, 1.0, 1.0, 0.0, 1.0).expect("valid fallback viewport")
@@ -391,7 +400,25 @@ pub fn run_dx11_worker(
             }
         }
 
-        if paused || (item.kind == WallpaperKind::Image && !needs_static_redraw) {
+        let (clock_changed, clock_bytes) = clock_raster.update(&params.asset_path);
+        if let Some(bytes) = clock_bytes {
+            if clock_pair.is_none() {
+                if let Ok(pair) = create_structured_srv(&device, w_u32.saturating_mul(h_u32)) {
+                    clock_pair = Some(pair);
+                }
+            }
+            if clock_changed {
+                if let Some((buf, _)) = clock_pair.as_mut() {
+                    update_dynamic_buf(&mut context, buf, bytes);
+                }
+            }
+        } else {
+            clock_pair = None;
+        }
+
+        if (paused || (item.kind == WallpaperKind::Image && !needs_static_redraw))
+            && !clock_changed
+        {
             thread::sleep(Duration::from_millis(80));
             last_tick = Instant::now();
             continue;
@@ -538,6 +565,7 @@ pub fn run_dx11_worker(
 
         let _ = context.set_viewports(&[vp]);
         context.set_rasterizer_state(Some(&rast_state));
+        let _ = context.set_blend_state(None, [0.0; 4], 0xFFFF_FFFF);
         context.set_primitive_topology(PrimitiveTopology::TriangleList);
 
         if render_gpu_3d {
@@ -614,6 +642,37 @@ pub fn run_dx11_worker(
             let srv = media_pair.as_ref().map(|(_, s)| s).unwrap_or(&dummy_srv);
             let _ = context.ps_set_shader_resources(0, &[Some(srv)]);
             let _ = context.draw(3, 0);
+        }
+
+        if let Some((_, clock_srv)) = clock_pair.as_ref() {
+            let _ = context.set_render_targets(&[Some(&rtv)], None);
+            context.set_input_layout(None);
+            context.set_vertex_shader(Some(&vs));
+            context.set_pixel_shader(Some(&ps_media));
+            let _ = context.set_blend_state(Some(&blend_alpha), [0.0; 4], 0xFFFF_FFFF);
+            let clock_constants: [u32; 16] = [
+                sim_time.to_bits(),
+                (w_u32 as f32).to_bits(),
+                (h_u32 as f32).to_bits(),
+                params.speed.to_bits(),
+                params.density.to_bits(),
+                params.palette_index(),
+                shader_index(&item.source),
+                w_u32,
+                h_u32,
+                2, // Stretch 1:1
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            update_dynamic_buf(&mut context, &mut cb_2d, as_byte_slice(&clock_constants));
+            let _ = context.ps_set_constant_buffers(0, &[Some(&cb_2d)]);
+            let _ = context.ps_set_shader_resources(0, &[Some(clock_srv)]);
+            let _ = context.draw(3, 0);
+            let _ = context.set_blend_state(None, [0.0; 4], 0xFFFF_FFFF);
         }
 
         let _ = swap_chain.present(1);

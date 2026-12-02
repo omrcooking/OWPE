@@ -8,14 +8,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use siftx12::{
-    Buffer, BufferDesc, ClearColor, CommandListType, CullMode, DescriptorHeapType, Device,
-    DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType, IndexFormat, InputElementDesc,
-    PipelineState, PixelFormat, PrimitiveTopology, ResourceState, RootSignatureBuilder,
-    ScissorRect, ShaderStage, ShaderVisibility, SwapChain, SwapChainDesc, Texture2DDesc, Viewport,
-    compile_hlsl,
+    compile_hlsl, BlendMode, Buffer, BufferDesc, ClearColor, CommandListType, CullMode,
+    DescriptorHeapType, Device, DxgiFactory, FeatureLevel, GraphicsPipelineDesc, HeapType,
+    IndexFormat, InputElementDesc, PipelineState, PixelFormat, PrimitiveTopology, ResourceState,
+    RootSignatureBuilder, ScissorRect, ShaderStage, ShaderVisibility, SwapChain, SwapChainDesc,
+    Texture2DDesc, Viewport,
 };
 
-use crate::clock_overlay::{ClockOverlayConfig, ClockOverlayHandle};
+use crate::clock_overlay::ClockRasterizer;
 use crate::config::{GraphicsApi, WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx11_engine;
 use crate::gl_engine;
@@ -137,7 +137,7 @@ pub(crate) struct SceneStyle {
     #[serde(default = "default_true_b")]
     pub audio_react: bool,
     #[serde(default)]
-    pub clock: ClockOverlayConfig,
+    pub clock: crate::clock_overlay::ClockOverlayConfig,
 }
 
 fn default_rim() -> f32 {
@@ -273,37 +273,17 @@ impl WorkerHandle {
 
 pub struct Dx12Engine {
     workers: HashMap<String, WorkerHandle>,
-    clock_overlays: HashMap<String, ClockOverlayHandle>,
 }
 
 impl Dx12Engine {
     pub fn new() -> Self {
         Self {
             workers: HashMap::new(),
-            clock_overlays: HashMap::new(),
         }
     }
 
     pub fn active_count(&self) -> usize {
         self.workers.len()
-    }
-
-    fn sync_clock_overlay(&mut self, target: &str, rect: (i32, i32, i32, i32), asset_path: &str) {
-        if let Some(old) = self.clock_overlays.remove(target) {
-            old.stop();
-        }
-        if let Some(st) = load_scene_style(asset_path) {
-            if st.clock.enabled {
-                let addon_root = std::path::Path::new(asset_path)
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .map(PathBuf::from);
-                self.clock_overlays.insert(
-                    target.to_string(),
-                    ClockOverlayHandle::spawn(rect, st.clock, addon_root),
-                );
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,23 +309,14 @@ impl Dx12Engine {
                 if let Some(w) = self.workers.remove(&k) {
                     w.stop();
                 }
-                if let Some(c) = self.clock_overlays.remove(&k) {
-                    c.stop();
-                }
             }
-        } else {
-            if let Some(w) = self.workers.remove("span") {
-                w.stop();
-            }
-            if let Some(c) = self.clock_overlays.remove("span") {
-                c.stop();
-            }
+        } else if let Some(w) = self.workers.remove("span") {
+            w.stop();
         }
 
         // If backend Graphics API changed, stop old worker and recreate on new API
         if let Some(existing) = self.workers.get(target) {
             if existing.api == api {
-                let asset_for_clock = params.asset_path.clone();
                 let _ = existing.tx.send(WorkerMsg::Update {
                     item,
                     params,
@@ -353,15 +324,12 @@ impl Dx12Engine {
                     addon,
                 });
                 let _ = existing.tx.send(WorkerMsg::SetPaused(paused));
-                self.sync_clock_overlay(target, rect, &asset_for_clock);
                 return Ok(());
             }
             if let Some(old) = self.workers.remove(target) {
                 old.stop();
             }
         }
-
-        let asset_for_clock = params.asset_path.clone();
 
         let (tx, rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
@@ -395,7 +363,6 @@ impl Dx12Engine {
                         join: Some(join),
                     },
                 );
-                self.sync_clock_overlay(target, rect, &asset_for_clock);
                 Ok(())
             }
             Ok(Err(err)) => {
@@ -431,9 +398,6 @@ impl Dx12Engine {
     }
 
     pub fn stop_target(&mut self, target: &str) {
-        if let Some(c) = self.clock_overlays.remove(target) {
-            c.stop();
-        }
         if let Some(w) = self.workers.remove(target) {
             w.stop();
         }
@@ -443,9 +407,6 @@ impl Dx12Engine {
     }
 
     pub fn stop_all(&mut self) {
-        for (_, c) in self.clock_overlays.drain() {
-            c.stop();
-        }
         for (_, w) in self.workers.drain() {
             w.stop();
         }
@@ -609,6 +570,14 @@ fn run_dx12_worker(
                 .with_topology_type(PrimitiveTopology::TriangleList);
         let media_pso = device.create_graphics_pipeline(&media_pso_desc)?;
 
+        let clock_pso_desc =
+            GraphicsPipelineDesc::new(&root_sig, &vs, &[PixelFormat::R8G8B8A8Unorm])?
+                .with_pixel_shader(&ps_media)
+                .with_cull_mode(CullMode::None)
+                .with_topology_type(PrimitiveTopology::TriangleList)
+                .with_blend_mode(BlendMode::AlphaBlend);
+        let clock_pso = device.create_graphics_pipeline(&clock_pso_desc)?;
+
         // Dummy 64-byte upload buffer for shader mode so root SRV is always valid
         let dummy_srv = device.create_buffer(&BufferDesc::new(64, HeapType::Upload)?)?;
 
@@ -672,6 +641,7 @@ fn run_dx12_worker(
             root_sig,
             shader_pso,
             media_pso,
+            clock_pso,
             dummy_srv,
             depth_tex,
             dsv_heap,
@@ -697,6 +667,7 @@ fn run_dx12_worker(
         root_sig,
         shader_pso,
         media_pso,
+        clock_pso,
         dummy_srv,
         _depth_tex,
         dsv_heap,
@@ -736,6 +707,8 @@ fn run_dx12_worker(
     let mut sim_time: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut needs_static_redraw = true;
+    let mut clock_raster = ClockRasterizer::new(w_u32, h_u32);
+    let mut clock_buffer: Option<Buffer> = None;
 
     let viewport = Viewport::new(0.0, 0.0, w_u32 as f32, h_u32 as f32, 0.0, 1.0).ok();
     let scissor = ScissorRect::new(0, 0, w_u32 as i32, h_u32 as i32).ok();
@@ -888,14 +861,30 @@ fn run_dx12_worker(
             }
         }
 
-        if paused && !needs_static_redraw {
+        let (clock_changed, clock_bytes) = clock_raster.update(&params.asset_path);
+        if let Some(bytes) = clock_bytes {
+            if clock_buffer.is_none() {
+                if let Ok(desc) = BufferDesc::new(bytes.len() as u64, HeapType::Upload) {
+                    clock_buffer = device.create_buffer(&desc).ok();
+                }
+            }
+            if clock_changed {
+                if let Some(buf) = clock_buffer.as_mut() {
+                    let _ = buf.write_bytes(0, bytes);
+                }
+            }
+        } else {
+            clock_buffer = None;
+        }
+
+        if paused && !needs_static_redraw && !clock_changed {
             thread::sleep(Duration::from_millis(80));
             last_tick = Instant::now();
             continue;
         }
 
         // Static image doesn't need 60fps redraws once presented
-        if item.kind == WallpaperKind::Image && !needs_static_redraw {
+        if item.kind == WallpaperKind::Image && !needs_static_redraw && !clock_changed {
             thread::sleep(Duration::from_millis(120));
             continue;
         }
@@ -1152,6 +1141,20 @@ fn run_dx12_worker(
                     rec.set_graphics_root_32bit_constants(0, &constants, 0)?;
                     let srv_buf = media_buffer.as_ref().unwrap_or(&dummy_srv);
                     rec.set_graphics_root_srv(1, srv_buf)?;
+                    rec.set_primitive_topology(PrimitiveTopology::TriangleList);
+                    rec.draw_instanced(3, 1, 0, 0)?;
+                }
+
+                if let Some(clock_srv) = clock_buffer.as_ref() {
+                    let mut clock_constants = constants;
+                    clock_constants[7] = w_u32;
+                    clock_constants[8] = h_u32;
+                    clock_constants[9] = 2; // Stretch 1:1
+                    rec.set_render_targets(&[rtv], None)?;
+                    rec.set_graphics_root_signature(&root_sig)?;
+                    rec.set_pipeline_state(&clock_pso);
+                    rec.set_graphics_root_32bit_constants(0, &clock_constants, 0)?;
+                    rec.set_graphics_root_srv(1, clock_srv)?;
                     rec.set_primitive_topology(PrimitiveTopology::TriangleList);
                     rec.draw_instanced(3, 1, 0, 0)?;
                 }

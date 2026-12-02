@@ -293,7 +293,7 @@ float4 unpack_rgba(uint packed) {
         (float)(packed & 0xFF) / 255.0,
         (float)((packed >> 8) & 0xFF) / 255.0,
         (float)((packed >> 16) & 0xFF) / 255.0,
-        1.0
+        (float)((packed >> 24) & 0xFF) / 255.0
     );
 }
 

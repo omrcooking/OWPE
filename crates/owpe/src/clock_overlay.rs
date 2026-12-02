@@ -1,26 +1,8 @@
-use std::path::Path;
-use std::sync::mpsc::{self, Sender};
-use std::sync::Once;
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use serde::Deserialize;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetParent, SetWindowPos,
-    UpdateLayeredWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WNDCLASSW,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
-};
-
-use crate::win32;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ClockOverlayConfig {
@@ -63,21 +45,6 @@ fn default_pos_y() -> f32 {
 }
 fn default_clock_color() -> [f32; 3] {
     [0.95, 0.94, 0.91]
-}
-
-static REGISTER_CLOCK_CLASS: Once = Once::new();
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe extern "system" fn clock_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub fn format_local_datetime(date_format: &str) -> (String, String) {
@@ -144,7 +111,7 @@ fn load_clock_font(addon_root: Option<&Path>, cfg: &ClockOverlayConfig) -> Optio
     None
 }
 
-fn draw_text_line(
+fn draw_text_line_rgba(
     buf: &mut [u8],
     buf_w: i32,
     buf_h: i32,
@@ -158,7 +125,6 @@ fn draw_text_line(
     let scale = PxScale::from(scale_px);
     let scaled = font.as_scaled(scale);
 
-    // Measure total advance width for centering
     let mut total_w = 0.0f32;
     let mut prev_id = None;
     for ch in text.chars() {
@@ -184,16 +150,14 @@ fn draw_text_line(
                 let px = bounds.min.x as i32 + gx as i32;
                 let py = bounds.min.y as i32 + gy as i32;
                 if px >= 0 && px < buf_w && py >= 0 && py < buf_h {
-                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
                     if a > 0 {
                         let idx = ((py * buf_w + px) * 4) as usize;
-                        // Premultiplied BGRA for UpdateLayeredWindow
-                        let old_a = buf[idx + 3] as u32;
-                        if a > old_a {
-                            buf[idx] = ((rgb[2] as u32 * a) / 255) as u8;
-                            buf[idx + 1] = ((rgb[1] as u32 * a) / 255) as u8;
-                            buf[idx + 2] = ((rgb[0] as u32 * a) / 255) as u8;
-                            buf[idx + 3] = a as u8;
+                        if a > buf[idx + 3] {
+                            buf[idx] = rgb[0];
+                            buf[idx + 1] = rgb[1];
+                            buf[idx + 2] = rgb[2];
+                            buf[idx + 3] = a;
                         }
                     }
                 }
@@ -204,133 +168,82 @@ fn draw_text_line(
     }
 }
 
-pub struct ClockOverlayHandle {
-    tx: Sender<()>,
-    join: Option<JoinHandle<()>>,
+/// CPU-cached RGBA rasterizer for the optional Date & Clock overlay.
+/// Re-rasterizes only when the minute ticks or the active asset changes.
+pub struct ClockRasterizer {
+    pub width: u32,
+    pub height: u32,
+    loaded_asset: String,
+    cfg: Option<ClockOverlayConfig>,
+    font: Option<FontVec>,
+    last_key: String,
+    rgba: Vec<u8>,
 }
 
-impl ClockOverlayHandle {
-    pub fn spawn(
-        rect: (i32, i32, i32, i32),
-        cfg: ClockOverlayConfig,
-        addon_root: Option<std::path::PathBuf>,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let join = thread::Builder::new()
-            .name("owpe-clock-overlay".into())
-            .spawn(move || {
-                run_clock_overlay(rect, cfg, addon_root.as_deref(), rx);
-            })
-            .ok();
-        Self { tx, join }
-    }
-
-    pub fn stop(mut self) {
-        let _ = self.tx.send(());
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+impl ClockRasterizer {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            loaded_asset: String::new(),
+            cfg: None,
+            font: None,
+            last_key: String::new(),
+            rgba: Vec::new(),
         }
     }
-}
 
-fn run_clock_overlay(
-    rect: (i32, i32, i32, i32),
-    cfg: ClockOverlayConfig,
-    addon_root: Option<&Path>,
-    rx: mpsc::Receiver<()>,
-) {
-    let Some(font) = load_clock_font(addon_root, &cfg) else {
-        return;
-    };
-    let Some(worker) = win32::find_worker_w() else {
-        return;
-    };
+    pub fn update(&mut self, asset_path: &str) -> (bool, Option<&[u8]>) {
+        if self.loaded_asset != asset_path {
+            self.loaded_asset = asset_path.to_string();
+            self.last_key.clear();
+            self.cfg = None;
+            self.font = None;
 
-    let (x, y, width, height) = rect;
-    let w = width.max(1);
-    let h = height.max(1);
-
-    let hwnd = unsafe {
-        let class_w = to_wide("OWPE_CLOCK_OVERLAY");
-        let title_w = to_wide("OWPE Clock Overlay");
-        let hinst: HINSTANCE = match GetModuleHandleW(None) {
-            Ok(m) => m.into(),
-            Err(_) => return,
-        };
-        REGISTER_CLOCK_CLASS.call_once(|| {
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(clock_wnd_proc),
-                hInstance: hinst,
-                lpszClassName: PCWSTR(class_w.as_ptr()),
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&wc);
-        });
-
-        let mut pt = POINT { x, y };
-        let _ = windows::Win32::Graphics::Gdi::MapWindowPoints(
-            None,
-            Some(worker),
-            std::slice::from_mut(&mut pt),
-        );
-
-        let Ok(hw) = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            PCWSTR(class_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            pt.x,
-            pt.y,
-            w,
-            h,
-            Some(worker),
-            None,
-            Some(hinst),
-            None,
-        ) else {
-            return;
-        };
-        let _ = SetWindowPos(
-            hw,
-            Some(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        hw
-    };
-
-    let mut last_rendered = String::new();
-    let rgb = [
-        (cfg.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (cfg.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (cfg.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-    ];
-
-    loop {
-        win32::pump_thread_messages();
-        if rx.try_recv().is_ok() {
-            break;
+            if let Some(st) = crate::dx12_engine::load_scene_style(asset_path) {
+                if st.clock.enabled && (st.clock.show_time || st.clock.show_date) {
+                    let addon_root = Path::new(asset_path)
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(PathBuf::from);
+                    self.font = load_clock_font(addon_root.as_deref(), &st.clock);
+                    if self.font.is_some() {
+                        self.cfg = Some(st.clock);
+                    }
+                }
+            }
         }
+
+        let (Some(cfg), Some(font)) = (self.cfg.as_ref(), self.font.as_ref()) else {
+            return (false, None);
+        };
 
         let (time_str, date_str) = format_local_datetime(&cfg.date_format);
         let key = format!("{time_str}|{date_str}");
-        if key != last_rendered {
-            last_rendered = key;
+        if key != self.last_key {
+            self.last_key = key;
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let needed = (self.width as usize) * (self.height as usize) * 4;
+            self.rgba.resize(needed, 0);
+            self.rgba.fill(0);
+
             let sz = cfg.font_size.clamp(18.0, 160.0) * (h as f32 / 720.0).clamp(0.85, 1.6);
-            let mut pixels = vec![0u8; (w * h * 4) as usize];
             let cx = w as f32 * cfg.pos_x.clamp(0.05, 0.95);
             let cy = h as f32 * cfg.pos_y.clamp(0.05, 0.95);
+            let rgb = [
+                (cfg.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (cfg.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (cfg.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
 
             if cfg.show_time && cfg.show_date {
-                draw_text_line(&mut pixels, w, h, &font, sz, &time_str, cx, cy, rgb);
-                draw_text_line(
-                    &mut pixels,
+                draw_text_line_rgba(&mut self.rgba, w, h, font, sz, &time_str, cx, cy, rgb);
+                draw_text_line_rgba(
+                    &mut self.rgba,
                     w,
                     h,
-                    &font,
+                    font,
                     (sz * 0.38).max(16.0),
                     &date_str,
                     cx,
@@ -338,13 +251,13 @@ fn run_clock_overlay(
                     rgb,
                 );
             } else if cfg.show_time {
-                draw_text_line(&mut pixels, w, h, &font, sz, &time_str, cx, cy, rgb);
+                draw_text_line_rgba(&mut self.rgba, w, h, font, sz, &time_str, cx, cy, rgb);
             } else if cfg.show_date {
-                draw_text_line(
-                    &mut pixels,
+                draw_text_line_rgba(
+                    &mut self.rgba,
                     w,
                     h,
-                    &font,
+                    font,
                     (sz * 0.65).max(18.0),
                     &date_str,
                     cx,
@@ -352,66 +265,9 @@ fn run_clock_overlay(
                     rgb,
                 );
             }
-
-            unsafe {
-                let screen_dc = GetDC(None);
-                let mem_dc = CreateCompatibleDC(Some(screen_dc));
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down DIB
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                if let Ok(hbmp) =
-                    CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-                {
-                    if !bits_ptr.is_null() {
-                        std::ptr::copy_nonoverlapping(
-                            pixels.as_ptr(),
-                            bits_ptr.cast::<u8>(),
-                            pixels.len(),
-                        );
-                        let old = SelectObject(mem_dc, hbmp.into());
-                        let pt_src = POINT { x: 0, y: 0 };
-                        let sz_wnd = SIZE { cx: w, cy: h };
-                        let blend = BLENDFUNCTION {
-                            BlendOp: AC_SRC_OVER as u8,
-                            BlendFlags: 0,
-                            SourceConstantAlpha: 255,
-                            AlphaFormat: AC_SRC_ALPHA as u8,
-                        };
-                        let _ = UpdateLayeredWindow(
-                            hwnd,
-                            Some(screen_dc),
-                            None,
-                            Some(&sz_wnd),
-                            Some(mem_dc),
-                            Some(&pt_src),
-                            COLORREF(0),
-                            Some(&blend),
-                            ULW_ALPHA,
-                        );
-                        SelectObject(mem_dc, old);
-                    }
-                    let _ = DeleteObject(hbmp.into());
-                }
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-            }
+            return (true, Some(self.rgba.as_slice()));
         }
 
-        thread::sleep(Duration::from_millis(500));
-    }
-
-    unsafe {
-        let _ = SetParent(hwnd, None);
-        let _ = DestroyWindow(hwnd);
+        (false, Some(self.rgba.as_slice()))
     }
 }

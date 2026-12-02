@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 use siftgl::{
-    Buffer, BufferDesc, Capability, ClearColor, ClearMask, ContextDesc, DataType, GlContext,
-    IndexType, PrimitiveMode, Program, Texture, Texture2DDesc, VertexArray, VertexAttribDesc,
-    Viewport,
+    BlendFactor, Buffer, BufferDesc, Capability, ClearColor, ClearMask, ContextDesc, DataType,
+    GlContext, IndexType, PrimitiveMode, Program, Texture, Texture2DDesc, VertexArray,
+    VertexAttribDesc, Viewport,
 };
 use windows::core::PCSTR;
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
@@ -18,6 +18,7 @@ use windows::Win32::Graphics::OpenGL::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 
+use crate::clock_overlay::ClockRasterizer;
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
     as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
@@ -503,6 +504,8 @@ pub fn run_gl_worker(
     let mut sim_time: f32 = 0.0;
     let mut last_tick = Instant::now();
     let mut needs_static_redraw = true;
+    let mut clock_raster = ClockRasterizer::new(w_u32, h_u32);
+    let mut clock_tex: Option<Texture> = None;
 
     loop {
         win32::pump_thread_messages();
@@ -630,7 +633,30 @@ pub fn run_gl_worker(
             }
         }
 
-        if paused || (item.kind == WallpaperKind::Image && !needs_static_redraw) {
+        let (clock_changed, clock_bytes) = clock_raster.update(&params.asset_path);
+        if let Some(bytes) = clock_bytes {
+            if clock_tex.is_none() {
+                clock_tex = Texture::new_2d(&gl, &Texture2DDesc::rgba8(w_u32, h_u32), Some(bytes)).ok();
+            } else if clock_changed {
+                if let Some(ctex) = clock_tex.as_ref() {
+                    let _ = ctex.upload_sub_2d(
+                        0,
+                        0,
+                        w_u32,
+                        h_u32,
+                        siftgl::PixelFormat::Rgba,
+                        siftgl::PixelType::U8,
+                        bytes,
+                    );
+                }
+            }
+        } else {
+            clock_tex = None;
+        }
+
+        if (paused || (item.kind == WallpaperKind::Image && !needs_static_redraw))
+            && !clock_changed
+        {
             thread::sleep(Duration::from_millis(80));
             last_tick = Instant::now();
             continue;
@@ -873,6 +899,21 @@ pub fn run_gl_worker(
             let _ = gl.draw_arrays(PrimitiveMode::Triangles, 0, 3);
         }
 
+        if let Some(ctex) = clock_tex.as_ref() {
+            gl.disable(Capability::DepthTest);
+            gl.enable(Capability::Blend);
+            gl.set_blend_func(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha);
+            vao_empty.bind();
+            prog_media.bind();
+            let _ = ctex.bind_unit(0);
+            set_u_i32(&prog_media, "u_tex", 0);
+            set_u_vec2(&prog_media, "u_res", [w_u32 as f32, h_u32 as f32]);
+            set_u_vec2(&prog_media, "u_media", [w_u32 as f32, h_u32 as f32]);
+            set_u_i32(&prog_media, "u_fit", 2);
+            let _ = gl.draw_arrays(PrimitiveMode::Triangles, 0, 3);
+            gl.disable(Capability::Blend);
+        }
+
         unsafe {
             let _ = SwapBuffers(hdc);
         }
@@ -887,6 +928,7 @@ pub fn run_gl_worker(
 
     // Explicitly drop siftgl resources before deleting WGL context
     drop(video_pipe);
+    drop(clock_tex);
     drop(tex_media);
     drop(mesh_gpu);
     drop(addon_prog);

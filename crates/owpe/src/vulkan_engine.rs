@@ -6,21 +6,23 @@ use std::time::{Duration, Instant};
 use owpe_sdk::{OwpeFrameContext, OwpeVertex3D};
 use owpe_sl::SpirvStage;
 use siftvulkan::{
-    AccessFlags, AttachmentDesc, AttachmentRef, Buffer, BufferDesc, BufferUsageFlags, ClearValue,
-    ColorBlendAttachment, CommandBufferUsageFlags, CommandPool, CommandPoolCreateFlags, CompareOp,
-    CompositeAlphaFlags, CullModeFlags, DescriptorPool, DescriptorPoolCreateFlags,
-    DescriptorPoolSize, DescriptorSetLayout, DescriptorSetLayoutBinding, DescriptorType, Device,
-    DeviceDesc, Entry, Extent2D, Fence, Format, Framebuffer, FrontFace, GraphicsPipeline,
-    GraphicsPipelineDesc, Image, ImageAspectFlags, ImageDesc, ImageLayout, ImageUsageFlags,
-    ImageViewDesc, ImageViewType, IndexType, Instance, InstanceDesc, LoadOp, MemoryPropertyFlags,
-    Offset2D, PipelineBindPoint, PipelineLayout, PipelineStageFlags, PolygonMode, PresentMode,
-    PrimitiveTopology, PushConstantRange, QueueFlags, Rect2D, RenderPass, RenderPassDesc,
-    SampleCountFlags, Semaphore, ShaderModule, ShaderStageFlags, SpirvCode, StoreOp, SubmitInfo,
-    SubpassDependency, SubpassDesc, Surface, Swapchain, SwapchainDesc, VertexInputAttribute,
-    VertexInputBinding, VertexInputRate, Viewport,
+    AccessFlags, AttachmentDesc, AttachmentRef, BlendFactor, BlendOp, Buffer, BufferDesc,
+    BufferUsageFlags, ClearValue, ColorBlendAttachment, ColorComponentFlags,
+    CommandBufferUsageFlags, CommandPool, CommandPoolCreateFlags, CompareOp, CompositeAlphaFlags,
+    CullModeFlags, DescriptorPool, DescriptorPoolCreateFlags, DescriptorPoolSize,
+    DescriptorSetLayout, DescriptorSetLayoutBinding, DescriptorType, Device, DeviceDesc, Entry,
+    Extent2D, Fence, Format, Framebuffer, FrontFace, GraphicsPipeline, GraphicsPipelineDesc, Image,
+    ImageAspectFlags, ImageDesc, ImageLayout, ImageUsageFlags, ImageViewDesc, ImageViewType,
+    IndexType, Instance, InstanceDesc, LoadOp, MemoryPropertyFlags, Offset2D, PipelineBindPoint,
+    PipelineLayout, PipelineStageFlags, PolygonMode, PresentMode, PrimitiveTopology,
+    PushConstantRange, QueueFlags, Rect2D, RenderPass, RenderPassDesc, SampleCountFlags, Semaphore,
+    ShaderModule, ShaderStageFlags, SpirvCode, StoreOp, SubmitInfo, SubpassDependency,
+    SubpassDesc, Surface, Swapchain, SwapchainDesc, VertexInputAttribute, VertexInputBinding,
+    VertexInputRate, Viewport,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
+use crate::clock_overlay::ClockRasterizer;
 use crate::config::{WallpaperItem, WallpaperKind, WallpaperParams};
 use crate::dx12_engine::{
     as_byte_slice, mat4_look_at_rh, mat4_mul, mat4_perspective_rh, mat4_rot_x, mat4_rot_y,
@@ -229,7 +231,7 @@ vec4 unpack_rgba(uint packed) {
         float(packed & 255u) / 255.0,
         float((packed >> 8u) & 255u) / 255.0,
         float((packed >> 16u) & 255u) / 255.0,
-        1.0
+        float((packed >> 24u) & 255u) / 255.0
     );
 }
 
@@ -669,6 +671,41 @@ pub fn run_vulkan_worker(
         )
         .map_err(|e| format!("GraphicsPipeline(Media) failed: {e}"))?;
 
+        let blend_clock = [ColorBlendAttachment {
+            blend_enable: true,
+            src_color_factor: BlendFactor::SrcAlpha,
+            dst_color_factor: BlendFactor::OneMinusSrcAlpha,
+            color_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::OneMinusSrcAlpha,
+            alpha_blend_op: BlendOp::Add,
+            color_write_mask: ColorComponentFlags::RGBA,
+        }];
+        let pipe_clock = GraphicsPipeline::new(
+            &device,
+            &GraphicsPipelineDesc {
+                vertex_shader: &vs_full,
+                vertex_entry: "main",
+                fragment_shader: Some(&fs_media_mod),
+                fragment_entry: "main",
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                topology: PrimitiveTopology::TriangleList,
+                polygon_mode: PolygonMode::Fill,
+                cull_mode: CullModeFlags::NONE,
+                front_face: FrontFace::CounterClockwise,
+                samples: SampleCountFlags::TYPE_1,
+                depth_test: false,
+                depth_write: false,
+                depth_compare_op: CompareOp::Less,
+                color_blend_attachments: &blend_clock,
+                layout: &layout_media,
+                render_pass: &render_pass,
+                subpass: 0,
+            },
+        )
+        .map_err(|e| format!("GraphicsPipeline(Clock) failed: {e}"))?;
+
         let ubo_desc = BufferDesc::uniform(256);
         let ubo_mesh = Buffer::new(&device, &ubo_desc).map_err(|e| format!("UBO(mesh) failed: {e}"))?;
         let ubo_floor = Buffer::new(&device, &ubo_desc).map_err(|e| format!("UBO(floor) failed: {e}"))?;
@@ -677,7 +714,7 @@ pub fn run_vulkan_worker(
 
         let mut desc_pool = DescriptorPool::new(
             &device,
-            3,
+            4,
             &[
                 DescriptorPoolSize {
                     descriptor_type: DescriptorType::UniformBuffer,
@@ -685,7 +722,7 @@ pub fn run_vulkan_worker(
                 },
                 DescriptorPoolSize {
                     descriptor_type: DescriptorType::StorageBuffer,
-                    count: 1,
+                    count: 2,
                 },
             ],
             DescriptorPoolCreateFlags::EMPTY,
@@ -700,6 +737,9 @@ pub fn run_vulkan_worker(
         let mut ds_media = desc_pool
             .allocate(&dsl_media)
             .map_err(|e| format!("DescriptorSet(media) failed: {e}"))?;
+        let mut ds_clock = desc_pool
+            .allocate(&dsl_media)
+            .map_err(|e| format!("DescriptorSet(clock) failed: {e}"))?;
         ds_mesh
             .write_buffer(0, DescriptorType::UniformBuffer, &ubo_mesh, 0, 256)
             .map_err(|e| format!("write_buffer(mesh) failed: {e}"))?;
@@ -709,6 +749,9 @@ pub fn run_vulkan_worker(
         ds_media
             .write_buffer(0, DescriptorType::StorageBuffer, &dummy_media_buf, 0, 16)
             .map_err(|e| format!("write_buffer(media) failed: {e}"))?;
+        ds_clock
+            .write_buffer(0, DescriptorType::StorageBuffer, &dummy_media_buf, 0, 16)
+            .map_err(|e| format!("write_buffer(clock) failed: {e}"))?;
 
         let floor_verts: [OwpeVertex3D; 4] = [
             OwpeVertex3D { pos: [-7.0, -1.25, -7.0], normal: [0.0, 1.0, 0.0] },
@@ -772,6 +815,7 @@ pub fn run_vulkan_worker(
             dsl_media,
             layout_media,
             pipe_media,
+            pipe_clock,
             ubo_mesh,
             ubo_floor,
             dummy_media_buf,
@@ -779,6 +823,7 @@ pub fn run_vulkan_worker(
             ds_mesh,
             ds_floor,
             ds_media,
+            ds_clock,
             floor_vb,
             floor_ib,
             cmd_pool,
@@ -809,6 +854,7 @@ pub fn run_vulkan_worker(
         _dsl_media,
         layout_media,
         pipe_media,
+        pipe_clock,
         ubo_mesh,
         ubo_floor,
         dummy_media_buf,
@@ -816,6 +862,7 @@ pub fn run_vulkan_worker(
         ds_mesh,
         ds_floor,
         mut ds_media,
+        mut ds_clock,
         floor_vb,
         floor_ib,
         _cmd_pool,
@@ -841,6 +888,8 @@ pub fn run_vulkan_worker(
     let mut video_pipe: Option<VideoPipe> = None;
     let mut media_buf: Option<Buffer> = None;
     let mut media_dims: (u32, u32) = (0, 0);
+    let mut clock_raster = ClockRasterizer::new(w_u32, h_u32);
+    let mut clock_buf: Option<Buffer> = None;
     let mut gpu_vb: Option<Buffer> = None;
     let mut gpu_ib: Option<Buffer> = None;
     let mut gpu_index_count: u32 = 0;
@@ -1020,7 +1069,35 @@ pub fn run_vulkan_worker(
             }
         }
 
-        if paused && !needs_static_redraw {
+        let (clock_changed, clock_bytes) = clock_raster.update(&params.asset_path);
+        if let Some(bytes) = clock_bytes {
+            if clock_buf.is_none() || clock_changed {
+                let _ = queue.wait_idle();
+                if clock_buf.is_none() {
+                    if let Ok(buf) = Buffer::new(&device, &BufferDesc::storage_host_visible(bytes.len() as u64)) {
+                        let _ = ds_clock.write_buffer(
+                            0,
+                            DescriptorType::StorageBuffer,
+                            &buf,
+                            0,
+                            bytes.len() as u64,
+                        );
+                        clock_buf = Some(buf);
+                    }
+                }
+                if let Some(buf) = clock_buf.as_ref() {
+                    let _ = buf.write_bytes(0, bytes);
+                }
+            }
+        } else if clock_buf.is_some() {
+            let _ = queue.wait_idle();
+            let _ = ds_clock.write_buffer(0, DescriptorType::StorageBuffer, &dummy_media_buf, 0, 16);
+            clock_buf = None;
+        }
+
+        if (paused || (item.kind == WallpaperKind::Image && !needs_static_redraw))
+            && !clock_changed
+        {
             thread::sleep(Duration::from_millis(80));
             last_tick = Instant::now();
             continue;
@@ -1290,6 +1367,40 @@ pub fn run_vulkan_worker(
                         ShaderStageFlags::FRAGMENT,
                         0,
                         as_byte_slice(&pc_words),
+                    )?;
+                    rec.draw(3, 1, 0, 0)?;
+                }
+
+                if clock_buf.is_some() {
+                    rec.bind_graphics_pipeline(&pipe_clock);
+                    rec.bind_descriptor_sets(
+                        PipelineBindPoint::Graphics,
+                        &layout_media,
+                        0,
+                        &[&ds_clock],
+                        &[],
+                    )?;
+                    let pc_clock: [u32; 14] = [
+                        sim_time.to_bits(),
+                        (w_u32 as f32).to_bits(),
+                        (h_u32 as f32).to_bits(),
+                        params.speed.to_bits(),
+                        params.density.to_bits(),
+                        params.palette_index(),
+                        0,
+                        w_u32,
+                        h_u32,
+                        2, // Stretch 1:1
+                        0,
+                        0,
+                        0,
+                        0,
+                    ];
+                    rec.push_constants(
+                        &layout_media,
+                        ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_byte_slice(&pc_clock),
                     )?;
                     rec.draw(3, 1, 0, 0)?;
                 }
