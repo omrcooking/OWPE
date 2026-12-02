@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -191,12 +191,12 @@ struct OwpeApp {
     state: AppState,
     monitors: Vec<win32::MonitorInfo>,
     virtual_bounds: win32::VirtualDesktopBounds,
-    engine: Dx12Engine,
+    engine: Arc<Mutex<Dx12Engine>>,
     selected_monitor_id: String,
     selected_wallpaper_id: String,
     filter: FilterKind,
     search_query: String,
-    global_paused: bool,
+    global_paused: Arc<AtomicBool>,
     auto_paused: bool,
     autostart: bool,
     error_banner: Option<String>,
@@ -211,6 +211,10 @@ struct OwpeApp {
 impl OwpeApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         configure_theme(&cc.egui_ctx);
+
+        let engine = Arc::new(Mutex::new(Dx12Engine::new()));
+        let global_paused = Arc::new(AtomicBool::new(false));
+        let allow_close = Arc::new(AtomicBool::new(false));
 
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_menu = Menu::new();
@@ -229,17 +233,38 @@ impl OwpeApp {
 
         let menu_tx = tray_tx.clone();
         let menu_ctx = cc.egui_ctx.clone();
+        let menu_engine = Arc::clone(&engine);
+        let menu_paused = Arc::clone(&global_paused);
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-            let act = match ev.id.0.as_str() {
-                "show" => Some(TrayAction::Show),
-                "pause" => Some(TrayAction::TogglePause),
-                "stop" => Some(TrayAction::StopAll),
-                "quit" => Some(TrayAction::Quit),
-                _ => None,
-            };
-            if let Some(a) = act {
-                let _ = menu_tx.send(a);
-                menu_ctx.request_repaint();
+            match ev.id.0.as_str() {
+                "show" => {
+                    win32::set_studio_window_visible(true);
+                    let _ = menu_tx.send(TrayAction::Show);
+                    menu_ctx.request_repaint();
+                }
+                "pause" => {
+                    let next = !menu_paused.load(Ordering::SeqCst);
+                    menu_paused.store(next, Ordering::SeqCst);
+                    if let Ok(eng) = menu_engine.lock() {
+                        eng.set_all_paused(next);
+                    }
+                    let _ = menu_tx.send(TrayAction::TogglePause);
+                    menu_ctx.request_repaint();
+                }
+                "stop" => {
+                    if let Ok(mut eng) = menu_engine.lock() {
+                        eng.stop_all();
+                    }
+                    let _ = menu_tx.send(TrayAction::StopAll);
+                    menu_ctx.request_repaint();
+                }
+                "quit" => {
+                    if let Ok(mut eng) = menu_engine.lock() {
+                        eng.stop_all();
+                    }
+                    std::process::exit(0);
+                }
+                _ => {}
             }
         }));
 
@@ -252,6 +277,7 @@ impl OwpeApp {
                 ..
             } = ev
             {
+                win32::set_studio_window_visible(true);
                 let _ = click_tx.send(TrayAction::Show);
                 click_ctx.request_repaint();
             }
@@ -260,22 +286,23 @@ impl OwpeApp {
         let state = AppState::load();
         let monitors = win32::enumerate_monitors();
         let virtual_bounds = win32::get_virtual_desktop_bounds();
-        let mut engine = Dx12Engine::new();
         let mut error_banner = None;
 
         // Restore previously active DX12 wallpapers on startup
-        for (target, assign) in &state.assignments {
-            if let Some(item) = state.library.iter().find(|w| w.id == assign.wallpaper_id) {
-                if let Some(rect) = resolve_target_rect(target, &monitors, virtual_bounds) {
-                    if let Err(err) = engine.apply(
-                        target,
-                        rect,
-                        item.clone(),
-                        assign.params.clone(),
-                        assign.paused,
-                        state.settings.target_fps,
-                    ) {
-                        error_banner = Some(err);
+        if let Ok(mut eng) = engine.lock() {
+            for (target, assign) in &state.assignments {
+                if let Some(item) = state.library.iter().find(|w| w.id == assign.wallpaper_id) {
+                    if let Some(rect) = resolve_target_rect(target, &monitors, virtual_bounds) {
+                        if let Err(err) = eng.apply(
+                            target,
+                            rect,
+                            item.clone(),
+                            assign.params.clone(),
+                            assign.paused,
+                            state.settings.target_fps,
+                        ) {
+                            error_banner = Some(err);
+                        }
                     }
                 }
             }
@@ -292,7 +319,7 @@ impl OwpeApp {
             .unwrap_or_default();
 
         if start_minimized {
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            win32::set_studio_window_visible(false);
         }
 
         Self {
@@ -304,7 +331,7 @@ impl OwpeApp {
             selected_wallpaper_id,
             filter: FilterKind::All,
             search_query: String::new(),
-            global_paused: false,
+            global_paused,
             auto_paused: false,
             autostart: win32::is_autostart_enabled(),
             error_banner,
@@ -313,7 +340,7 @@ impl OwpeApp {
             last_frame: Instant::now(),
             tray_rx,
             _tray_icon: tray_icon,
-            allow_close: Arc::new(AtomicBool::new(false)),
+            allow_close,
         }
     }
 
@@ -352,14 +379,23 @@ impl OwpeApp {
         }
 
         let params = item.params.clone();
-        match self.engine.apply(
-            &target,
-            rect,
-            item.clone(),
-            params.clone(),
-            self.global_paused || self.auto_paused,
-            self.state.settings.target_fps,
-        ) {
+        let paused = self.global_paused.load(Ordering::SeqCst) || self.auto_paused;
+        let apply_res = self
+            .engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())
+            .and_then(|mut eng| {
+                eng.apply(
+                    &target,
+                    rect,
+                    item.clone(),
+                    params.clone(),
+                    paused,
+                    self.state.settings.target_fps,
+                )
+            });
+
+        match apply_res {
             Ok(()) => {
                 self.error_banner = None;
                 self.state.assignments.insert(
@@ -387,12 +423,9 @@ impl OwpeApp {
             if assign.wallpaper_id == wp_id {
                 assign.params = params.clone();
                 if let Some(item) = self.state.library.iter().find(|w| w.id == wp_id).cloned() {
-                    self.engine.update_params(
-                        &target,
-                        item,
-                        params,
-                        self.state.settings.target_fps,
-                    );
+                    if let Ok(eng) = self.engine.lock() {
+                        eng.update_params(&target, item, params, self.state.settings.target_fps);
+                    }
                 }
             }
         }
@@ -568,52 +601,75 @@ impl OwpeApp {
                     let _ = drag_rect;
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Window control buttons (Close, Maximize, Minimize)
-                        let close_btn = ui.add_sized(
-                            Vec2::new(44.0, 44.0),
-                            egui::Button::new(RichText::new("✕").size(12.0))
-                                .frame(false),
+                        // Crisp vector-drawn Window Control Buttons (Close, Maximize, Minimize)
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(Vec2::new(44.0, 44.0), Sense::click());
+                        let close_fg = if close_resp.hovered() {
+                            ui.painter().rect_filled(close_rect, 0.0, tokens::ACCENT);
+                            tokens::ACCENT_INK
+                        } else {
+                            tokens::INK_SECONDARY
+                        };
+                        let cc = close_rect.center();
+                        let r = 4.5;
+                        ui.painter().line_segment(
+                            [Pos2::new(cc.x - r, cc.y - r), Pos2::new(cc.x + r, cc.y + r)],
+                            Stroke::new(1.4, close_fg),
                         );
-                        if close_btn.hovered() {
-                            ui.painter().rect_filled(close_btn.rect, 0.0, tokens::ACCENT);
-                            ui.painter().text(
-                                close_btn.rect.center(),
-                                Align2::CENTER_CENTER,
-                                "✕",
-                                FontId::proportional(12.0),
-                                tokens::ACCENT_INK,
-                            );
-                        }
-                        if close_btn.clicked() {
-                            if self.state.settings.minimize_to_tray && self.engine.active_count() > 0 {
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        ui.painter().line_segment(
+                            [Pos2::new(cc.x + r, cc.y - r), Pos2::new(cc.x - r, cc.y + r)],
+                            Stroke::new(1.4, close_fg),
+                        );
+                        if close_resp.clicked() {
+                            if self.state.settings.minimize_to_tray {
+                                win32::set_studio_window_visible(false);
                             } else {
-                                self.engine.stop_all();
+                                if let Ok(mut eng) = self.engine.lock() {
+                                    eng.stop_all();
+                                }
                                 self.allow_close.store(true, Ordering::SeqCst);
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                         }
 
-                        let max_btn = ui.add_sized(
-                            Vec2::new(42.0, 44.0),
-                            egui::Button::new(RichText::new("☐").size(12.0)).frame(false),
+                        let (max_rect, max_resp) =
+                            ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
+                        if max_resp.hovered() {
+                            ui.painter().rect_filled(max_rect, 0.0, tokens::BG_SUBTLE);
+                        }
+                        let mc = max_rect.center();
+                        ui.painter().rect_stroke(
+                            Rect::from_center_size(mc, Vec2::new(9.0, 9.0)),
+                            0.0,
+                            Stroke::new(1.3, tokens::INK_SECONDARY),
+                            StrokeKind::Inside,
                         );
-                        if max_btn.clicked() {
+                        if max_resp.clicked() {
                             let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
                         }
 
-                        let min_btn = ui.add_sized(
-                            Vec2::new(42.0, 44.0),
-                            egui::Button::new(RichText::new("—").size(12.0)).frame(false),
+                        let (min_rect, min_resp) =
+                            ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
+                        if min_resp.hovered() {
+                            ui.painter().rect_filled(min_rect, 0.0, tokens::BG_SUBTLE);
+                        }
+                        let nc = min_rect.center();
+                        ui.painter().line_segment(
+                            [Pos2::new(nc.x - 5.0, nc.y), Pos2::new(nc.x + 5.0, nc.y)],
+                            Stroke::new(1.4, tokens::INK_SECONDARY),
                         );
-                        if min_btn.clicked() {
+                        if min_resp.clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
 
                         ui.separator();
 
-                        let active = self.engine.active_count() > 0;
+                        let active = self
+                            .engine
+                            .lock()
+                            .map(|e| e.active_count() > 0)
+                            .unwrap_or(false);
                         if ui
                             .add_enabled(
                                 active,
@@ -625,14 +681,17 @@ impl OwpeApp {
                             )
                             .clicked()
                         {
-                            self.engine.stop_all();
+                            if let Ok(mut eng) = self.engine.lock() {
+                                eng.stop_all();
+                            }
                             self.state.assignments.clear();
-                            self.global_paused = false;
+                            self.global_paused.store(false, Ordering::SeqCst);
                             self.auto_paused = false;
                             let _ = self.state.save();
                         }
 
-                        let pause_lbl = if self.global_paused {
+                        let is_paused = self.global_paused.load(Ordering::SeqCst);
+                        let pause_lbl = if is_paused {
                             "Resume All"
                         } else {
                             "Pause All"
@@ -641,9 +700,11 @@ impl OwpeApp {
                             .add_enabled(active, egui::Button::new(RichText::new(pause_lbl).size(12.0)))
                             .clicked()
                         {
-                            self.global_paused = !self.global_paused;
-                            self.engine
-                                .set_all_paused(self.global_paused || self.auto_paused);
+                            let next = !is_paused;
+                            self.global_paused.store(next, Ordering::SeqCst);
+                            if let Ok(eng) = self.engine.lock() {
+                                eng.set_all_paused(next || self.auto_paused);
+                            }
                         }
 
                         if ui
@@ -765,7 +826,9 @@ impl OwpeApp {
                                     .collect();
                                 for k in keys {
                                     self.state.assignments.remove(&k);
-                                    self.engine.stop_target(&k);
+                                    if let Ok(mut eng) = self.engine.lock() {
+                                        eng.stop_target(&k);
+                                    }
                                 }
                                 self.selected_wallpaper_id = self
                                     .state
@@ -927,12 +990,14 @@ impl OwpeApp {
                                             .find(|w| w.id == assign.wallpaper_id)
                                             .cloned()
                                         {
-                                            self.engine.update_params(
-                                                target,
-                                                item,
-                                                assign.params.clone(),
-                                                fps,
-                                            );
+                                            if let Ok(eng) = self.engine.lock() {
+                                                eng.update_params(
+                                                    target,
+                                                    item,
+                                                    assign.params.clone(),
+                                                    fps,
+                                                );
+                                            }
                                         }
                                     }
                                     let _ = self.state.save();
@@ -951,7 +1016,9 @@ impl OwpeApp {
                     {
                         if !self.state.settings.auto_pause_fullscreen && self.auto_paused {
                             self.auto_paused = false;
-                            self.engine.set_all_paused(self.global_paused);
+                            if let Ok(eng) = self.engine.lock() {
+                                eng.set_all_paused(self.global_paused.load(Ordering::SeqCst));
+                            }
                         }
                         let _ = self.state.save();
                     }
@@ -1352,17 +1419,16 @@ impl OwpeApp {
 
 impl eframe::App for OwpeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept OS close to support minimize-to-tray
+        // Intercept OS close (e.g. Alt+F4 / taskbar close) to support minimize-to-tray
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close.load(Ordering::SeqCst)
             && self.state.settings.minimize_to_tray
-            && self.engine.active_count() > 0
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            win32::set_studio_window_visible(false);
         }
 
-        // Process tray events
+        // Process tray UI sync events
         while let Ok(act) = self.tray_rx.try_recv() {
             match act {
                 TrayAction::Show => {
@@ -1370,22 +1436,18 @@ impl eframe::App for OwpeApp {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                TrayAction::TogglePause => {
-                    self.global_paused = !self.global_paused;
-                    self.engine
-                        .set_all_paused(self.global_paused || self.auto_paused);
-                }
+                TrayAction::TogglePause => {}
                 TrayAction::StopAll => {
-                    self.engine.stop_all();
                     self.state.assignments.clear();
-                    self.global_paused = false;
+                    self.global_paused.store(false, Ordering::SeqCst);
                     self.auto_paused = false;
                     let _ = self.state.save();
                 }
                 TrayAction::Quit => {
-                    self.engine.stop_all();
-                    self.allow_close.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if let Ok(mut eng) = self.engine.lock() {
+                        eng.stop_all();
+                    }
+                    std::process::exit(0);
                 }
             }
         }
@@ -1393,12 +1455,20 @@ impl eframe::App for OwpeApp {
         // Periodic fullscreen auto-pause check (every 1.5s)
         if self.last_fs_check.elapsed() >= Duration::from_millis(1500) {
             self.last_fs_check = Instant::now();
-            if self.engine.active_count() > 0 && self.state.settings.auto_pause_fullscreen {
+            let active = self
+                .engine
+                .lock()
+                .map(|e| e.active_count() > 0)
+                .unwrap_or(false);
+            if active && self.state.settings.auto_pause_fullscreen {
                 let fs = win32::is_fullscreen_app_active();
                 if fs != self.auto_paused {
                     self.auto_paused = fs;
-                    self.engine
-                        .set_all_paused(self.global_paused || self.auto_paused);
+                    if let Ok(eng) = self.engine.lock() {
+                        eng.set_all_paused(
+                            self.global_paused.load(Ordering::SeqCst) || self.auto_paused,
+                        );
+                    }
                 }
             }
         }

@@ -19,12 +19,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
     FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    PeekMessageW, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, HWND_BOTTOM, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPIF_SENDCHANGE,
-    SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    PeekMessageW, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, HWND_BOTTOM, MSG, PM_REMOVE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL,
+    SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +295,23 @@ pub fn pump_thread_messages() {
 pub fn refresh_desktop_wallpaper() {
     unsafe {
         let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, SPIF_SENDCHANGE);
+    }
+}
+
+pub fn set_studio_window_visible(visible: bool) {
+    let title = to_wide("OWPE — Open Wallpaper Engine");
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                if visible {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
     }
 }
 
